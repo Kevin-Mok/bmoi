@@ -1,4 +1,4 @@
-/// `bmoi watch`: a 2-second scan of every listed repo and live path, a 300 ms quiet window,
+/// `bmoi watch`: a 1-second scan of every listed repo and live path, a 300 ms quiet window,
 /// then one locked sync. Pauses on an off-main branch and on git's own operation markers.
 namespace bmoi
 
@@ -211,7 +211,7 @@ pub fn watch_loop(home: str, state_dir: str, o: Options) -> u8
         } else if changed_at >= 0i64 {
             100_000_000u64
         } else {
-            2_000_000_000u64
+            1_000_000_000u64
         }
         let got: Option<std.sys.Signal> = std.sys.Signals.wait(w, Option.Some(pause_wait))?
         if got is .Some(_) { stop = true }

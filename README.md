@@ -27,7 +27,7 @@ State and backups are in `~/.local/state/bmoi/`.
 ## Watch
 
 `bmoi watch [--repo DIR] [--plain]` keeps syncing: it scans every listed repo
-and live file every 2 seconds, waits for 300 ms of quiet, then runs the same
+and live file every second, waits for 300 ms of quiet, then runs the same
 locked sync. It pauses while the repo is not on `main` or while git holds a
 merge, rebase, cherry-pick or index marker; worktrees are not watched. SIGINT
 and SIGTERM stop it cleanly. `sync-paths` is reloaded when it changes, so added
