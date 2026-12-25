@@ -1,14 +1,15 @@
 """End-to-end tests for `bmoi`: the real binary in a throwaway home.
 
-The only shim is a `chezmoi` launcher in `real-bin/` that adds isolated global
-flags. Nothing here reads or writes the machine's real home.
+There is no `chezmoi` shim. Every run gets an isolated home, state folder, config
+folder and a `PATH` that holds no `chezmoi` at all, so a hidden call would fail.
+One test also plants a poisoned `chezmoi` and proves it is never run.
+Nothing here reads or writes the machine's real home.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import shlex
 import shutil
 import stat
 import subprocess
@@ -18,9 +19,9 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 BLOOD_DIR = Path.home() / ".blood" / "bin"
+HEADER = {"default": "deny", "format": "exact-allowlist", "exclude_preserved_targets": 417}
 UPDATED = "updated"
 SAVED = "saved"
-MERGED = "merged"
 LEFT_ALONE = "left alone"
 CHECKED = " checked in "
 
@@ -33,11 +34,10 @@ def bmoi(tmp_path_factory):
         binary = Path(override)
         assert binary.is_file(), f"BMOI_BIN is not a file: {binary}"
         return binary
-    assert shutil.which("chezmoi"), "chezmoi is required"
-    assert shutil.which("git"), "git is required for template merges"
-    binary = tmp_path_factory.mktemp("bmoi-build") / "bmoi"
     env = dict(os.environ, PATH=f"{BLOOD_DIR}:{os.environ.get('PATH', '')}",
                BLOOD_CC=os.environ.get("BLOOD_CC", "clang-19"))
+    assert shutil.which("blood", path=env["PATH"]), "blood is required to build bmoi"
+    binary = tmp_path_factory.mktemp("bmoi-build") / "bmoi"
     built = subprocess.run(["blood", "build", "--release", "-o", str(binary)],
                            cwd=REPO / "src", env=env,
                            capture_output=True, text=True)
@@ -47,37 +47,29 @@ def bmoi(tmp_path_factory):
 
 
 class Sandbox:
-    """One throwaway home, chezmoi source, isolated cache and state."""
+    """One throwaway home, dotfiles repo, isolated config, state and PATH."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
-        self.repo = root / "source"
+        self.repo = root / "repo"
         self.home = root / "home"
         self.state = root / "state"
-        self.cache = root / "cache"
-        self.real_bin = root / "real-bin"
-        self.log = root / "chezmoi-calls"
-        for folder in (self.repo, self.home, self.state, self.cache, self.real_bin):
+        self.config_home = root / "config-home"
+        self.bin = root / "bin"
+        for folder in (self.repo, self.home, self.state, self.config_home, self.bin):
             folder.mkdir(parents=True, exist_ok=True)
+        self.config_path = self.config_home / "bmoi" / "config.toml"
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.log = root / "outside-calls"
         self.log.write_text("")
-        config = root / "chezmoi.toml"
-        config.write_text("")
-        globals_ = [shutil.which("chezmoi"), "--config", str(config),
-                    "--source", str(self.repo), "--destination", str(self.home),
-                    "--cache", str(self.cache), "--persistent-state",
-                    str(root / "chezmoi-state.db")]
-        launcher = self.real_bin / "chezmoi"
-        launcher.write_text(
-            "#!/bin/sh\n"
-            "printf 'chezmoi:%s\\n' \"$*\" >> \"$TEST_LOG\"\n"
-            'if [ -n "${TEST_SLOW_CHEZMOI:-}" ]; then sleep "$TEST_SLOW_CHEZMOI"; fi\n'
-            "exec " + shlex.join(globals_) + ' "$@"\n')
-        launcher.chmod(0o755)
+        self._entries: list[str] = []
+        self.flush_catalog()
+        self.set_repo_config(self.repo)
 
     def env(self, **extra: str) -> dict[str, str]:
-        env = dict(os.environ, HOME=str(self.home),
-                   PATH=f"{self.real_bin}:{os.environ.get('PATH', '')}",
-                   XDG_STATE_HOME=str(self.state), TEST_LOG=str(self.log))
+        env = dict(os.environ, HOME=str(self.home), PATH=str(self.bin),
+                   XDG_STATE_HOME=str(self.state),
+                   XDG_CONFIG_HOME=str(self.config_home))
         env.update(extra)
         return env
 
@@ -86,15 +78,43 @@ class Sandbox:
             **extra: str) -> subprocess.CompletedProcess:
         command = [str(binary), *args]
         if umask is not None:
-            command = ["sh", "-c", f'umask {umask:03o}; exec "$@"', "sh", *command]
+            # /bin/sh does not depend on the sandbox PATH, which holds no tools.
+            command = ["/bin/sh", "-c", f'umask {umask:03o}; exec "$@"', "sh", *command]
         return subprocess.run(command, cwd=cwd or self.home, env=self.env(**extra),
                               capture_output=True, text=True, timeout=timeout)
 
-    def source(self, name: str, text: str, mode: int = 0o644) -> Path:
+    def flush_catalog(self, entries: list[str] | None = None) -> None:
+        if entries is not None:
+            self._entries = list(entries)
+        lines = [json.dumps(HEADER)]
+        lines.extend(json.dumps(name, ensure_ascii=False) for name in self._entries)
+        (self.repo / "sync-paths").write_text("\n".join(lines) + "\n")
+
+    def catalog(self, *names: str) -> None:
+        self._entries.extend(name for name in names if name not in self._entries)
+        self.flush_catalog()
+
+    def uncatalog(self, name: str) -> None:
+        self._entries = [entry for entry in self._entries if entry != name]
+        self.flush_catalog()
+
+    def set_catalog_text(self, text: str) -> None:
+        (self.repo / "sync-paths").write_text(text)
+
+    def set_repo_config(self, path: Path) -> None:
+        self.set_config(f'repo = "{path}"\n')
+
+    def set_config(self, text: str) -> None:
+        self.config_path.write_text(text)
+
+    def source(self, name: str, text: str, mode: int = 0o644,
+               listed: bool = True) -> Path:
         path = self.repo / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
         path.chmod(mode)
+        if listed:
+            self.catalog(name)
         return path
 
     def live(self, name: str) -> Path:
@@ -107,15 +127,13 @@ class Sandbox:
         path.chmod(mode)
         return path
 
-    def calls(self) -> list[str]:
-        return [line for line in self.log.read_text().splitlines() if line]
-
-    def clear_calls(self) -> None:
-        self.log.write_text("")
-
     def backups(self) -> list[Path]:
         folder = self.state / "bmoi" / "backups"
-        return sorted(path for path in folder.rglob("*") if path.is_file()) if folder.exists() else []
+        return sorted(path for path in folder.rglob("*")
+                      if path.is_file()) if folder.exists() else []
+
+    def state_file(self) -> Path:
+        return self.state / "bmoi" / "state.json"
 
 
 @pytest.fixture
@@ -151,6 +169,25 @@ def mode_of(path: Path) -> int:
     return stat.S_IMODE(path.lstat().st_mode)
 
 
+# The list is the only source of truth: no external process may list the repo.
+def test_chezmoi_is_absent_from_the_sandbox_path(sandbox, bmoi):
+    assert shutil.which("chezmoi", path=str(sandbox.bin)) is None
+    sandbox.source("dot_plain", "plain\n")
+    expect(sandbox.run(bmoi), 0)
+    assert sandbox.live(".plain").read_text() == "plain\n"
+
+
+def test_a_present_chezmoi_is_never_called(sandbox, bmoi):
+    poisoned = sandbox.bin / "chezmoi"
+    poisoned.write_text(f'#!/bin/sh\nprintf "chezmoi:%s\\n" "$*" >> "{sandbox.log}"\nexit 97\n')
+    poisoned.chmod(0o755)
+    sandbox.source("dot_plain", "plain\n")
+    proc = sandbox.run(bmoi)
+    expect(proc, 0, "bmoi must not call chezmoi at runtime")
+    assert sandbox.log.read_text() == ""
+    assert sandbox.live(".plain").read_text() == "plain\n"
+
+
 # Row 1: live path and repo path are the same inode.
 def test_row1_same_inode_is_left_alone(sandbox, bmoi):
     source = sandbox.source("dot_plain", "hardlinked\n")
@@ -168,30 +205,27 @@ def test_row1_same_inode_is_left_alone(sandbox, bmoi):
 def test_row2_empty_repo_file_creates_nothing(sandbox, bmoi):
     sandbox.source("dot_empty", "")
     proc = sandbox.run(bmoi)
-    expect(proc, 0, "chezmoi does not create empty sources, so bmoi must not either")
+    expect(proc, 0, "an empty repo file is never created")
     assert not sandbox.live(".empty").exists()
     assert UPDATED not in proc.stdout.lower()
     assert_checked(proc)
 
 
-# Row 3: unsupported attribute.
-def test_row3_encrypted_attribute_leaves_live_alone(sandbox, bmoi):
-    sandbox.source("encrypted_dot_creds.age", "ciphertext\n")
-    live = sandbox.write_live(".creds.age", "local ciphertext\n")
+def test_unlisted_repo_file_is_ignored(sandbox, bmoi):
+    sandbox.source("dot_listed", "listed\n")
+    sandbox.source("dot_hidden", "hidden\n", listed=False)
     proc = sandbox.run(bmoi)
-    expect(proc, 3, "unsupported source must be reported, not written")
-    assert live.read_text() == "local ciphertext\n"
-    assert LEFT_ALONE in proc.stdout and ".creds.age" in proc.stdout
-    assert_checked(proc)
+    expect(proc, 0)
+    assert not sandbox.live(".hidden").exists()
+    assert ".hidden" not in proc.stdout
 
 
-def test_row3_modify_attribute_leaves_live_alone(sandbox, bmoi):
-    sandbox.source("modify_dot_merged", "#!/bin/sh\n")
-    live = sandbox.write_live(".merged", "local script\n")
+def test_unlisted_live_file_is_left_alone(sandbox, bmoi):
+    sandbox.source("dot_listed", "listed\n")
+    live = sandbox.write_live(".mine", "mine\n")
     proc = sandbox.run(bmoi)
-    expect(proc, 3, "modify_ sources are unsupported for bmoi")
-    assert live.read_text() == "local script\n"
-    assert LEFT_ALONE in proc.stdout and ".merged" in proc.stdout
+    expect(proc, 0)
+    assert live.read_text() == "mine\n"
 
 
 # Row 4: live file is missing.
@@ -261,17 +295,6 @@ def test_symlink_source_is_created_and_updated_as_a_link(sandbox, bmoi):
     assert source.read_text() == "second-target\n"
 
 
-def test_link_chezmoi_wrote_is_not_a_live_edit(sandbox, bmoi):
-    """chezmoi records a hash of a link's text, so the first run must convert it."""
-    source = sandbox.source("symlink_dot_link", "old-target\n")
-    subprocess.run(["chezmoi", "apply", "--no-tty"], env=sandbox.env(), cwd=sandbox.home, check=True)
-    assert os.readlink(sandbox.live(".link")) == "old-target"
-    source.write_text("new-target\n")
-    expect(sandbox.run(bmoi), 0)
-    assert os.readlink(sandbox.live(".link")) == "new-target"
-    assert source.read_text() == "new-target\n"
-
-
 def test_live_link_edit_is_imported_as_link_text(sandbox, bmoi):
     source = sandbox.source("symlink_dot_link", "repo-target\n")
     expect(sandbox.run(bmoi), 0)
@@ -311,10 +334,12 @@ def test_row6_other_permission_differences_are_ignored(sandbox, bmoi):
     assert_checked(proc)
 
 
-# Row 7: live file is empty, repo file is not.
-def test_row7_empty_live_file_is_refilled(sandbox, bmoi):
+# Row 7: live file is empty, with a record that it held the repo bytes.
+def test_row7_empty_live_file_with_a_record_is_refilled(sandbox, bmoi):
     sandbox.source("dot_refill", "content\n")
-    live = sandbox.write_live(".refill", "", mode=0o644)
+    expect(sandbox.run(bmoi), 0)
+    live = sandbox.live(".refill")
+    live.write_text("")
     proc = sandbox.run(bmoi)
     expect(proc, 0)
     assert live.read_text() == "content\n"
@@ -334,36 +359,10 @@ def test_row8_unchanged_live_file_is_overwritten(sandbox, bmoi):
     assert UPDATED in second.stdout.lower()
 
 
-# Row 9: live was edited and the repo file is a template.
-def test_row9_clean_template_merge_is_written(sandbox, bmoi):
-    source = sandbox.source("dot_merged.tmpl", "value = 1\n")
-    live = sandbox.write_live(".merged", "value = 1\n# local note\n")
-    proc = sandbox.run(bmoi)
-    expect(proc, 0)
-    assert live.read_text() == "value = 1\n# local note\n"
-    assert MERGED in proc.stdout and ".merged" in proc.stdout
-    merged = source.read_text()
-    assert "value = 1" in merged and "# local note" in merged
-    assert any(path.read_text() == "value = 1\n" for path in sandbox.backups()), \
-        "the previous template must be backed up"
-
-
-def test_row9_template_render_mismatch_is_left_alone(sandbox, bmoi):
-    source = sandbox.source("dot_guard.tmpl", "os = {{ .chezmoi.os }}\n")
-    live = sandbox.write_live(".guard", "os = {{ .chezmoi.os }}\n")
-    before = source.read_text()
-    proc = sandbox.run(bmoi)
-    expect(proc, 3, "a merge that does not render to the live bytes must be refused")
-    assert source.read_text() == before
-    assert live.read_text() == "os = {{ .chezmoi.os }}\n"
-    assert LEFT_ALONE in proc.stdout and "template" in proc.stdout.lower()
-    assert not list((sandbox.state / "bmoi" / "backups").glob("run.*")), \
-        "a refused merge must not leave a folder behind on every run"
-
-
 # Row 10: live was edited.
 def test_row10_live_edit_is_imported_with_backup_and_no_rename(sandbox, bmoi):
     source = sandbox.source("dot_reviewed", "repo version\n")
+    expect(sandbox.run(bmoi), 0)
     live = sandbox.write_live(".reviewed", "live edit\n")
     proc = sandbox.run(bmoi)
     expect(proc, 0)
@@ -379,18 +378,95 @@ def test_row10_live_edit_is_imported_with_backup_and_no_rename(sandbox, bmoi):
     assert mode_of(run_dir) == 0o700
 
 
-# Empty leftover source folder from a culled skill.
-def test_leftover_empty_source_folder_is_ignored(sandbox, bmoi):
-    leftover = sandbox.repo / "dot_leftover"
-    leftover.mkdir()
+# A differing file with no saved record is never guessed to be a live edit.
+def test_differing_live_without_a_record_is_kept_without_writes(sandbox, bmoi):
+    source = sandbox.source("dot_careful", "repo version\n")
+    live = sandbox.write_live(".careful", "live version\n")
+    first = sandbox.run(bmoi)
+    expect(first, 3, "no record means the live bytes may not win")
+    assert LEFT_ALONE in first.stdout and ".careful" in first.stdout
+    assert source.read_text() == "repo version\n"
+    assert live.read_text() == "live version\n"
+    assert sandbox.backups() == []
+    second = sandbox.run(bmoi)
+    expect(second, 3, "a retry must not invent a baseline")
+    assert source.read_text() == "repo version\n"
+    assert live.read_text() == "live version\n"
+    assert sandbox.backups() == []
+
+
+def test_empty_live_without_a_record_is_kept_without_writes(sandbox, bmoi):
+    source = sandbox.source("dot_careful", "repo version\n")
+    live = sandbox.write_live(".careful", "")
+    first = sandbox.run(bmoi)
+    expect(first, 3, "an empty live file with no record is still an edit")
+    assert LEFT_ALONE in first.stdout and ".careful" in first.stdout
+    assert live.read_text() == ""
+    assert source.read_text() == "repo version\n"
+    second = sandbox.run(bmoi)
+    expect(second, 3, "no implicit baseline across retries")
+    assert live.read_text() == ""
+
+
+def test_identical_live_without_a_record_establishes_the_baseline(sandbox, bmoi):
+    source = sandbox.source("dot_twin", "same\n")
+    live = sandbox.write_live(".twin", "same\n")
+    expect(sandbox.run(bmoi), 0)
+    assert live.read_text() == "same\n"
+    source.write_text("next\n")
     proc = sandbox.run(bmoi)
-    expect(proc, 0, "an empty source folder must not stop the run")
-    assert not sandbox.live(".leftover").exists(), "folders are only created for files"
-    assert LEFT_ALONE not in proc.stdout
-    assert_checked(proc)
+    expect(proc, 0, "a baseline recorded from equal bytes must let the repo win")
+    assert live.read_text() == "next\n"
 
 
-# 0700 live folder against 0775 repo folder.
+def test_missing_live_is_created_even_without_state(sandbox, bmoi):
+    sandbox.source("dot_new", "new\n")
+    expect(sandbox.run(bmoi), 0)
+    assert sandbox.live(".new").read_text() == "new\n"
+
+
+def test_a_missing_state_file_does_not_turn_drift_into_an_import(sandbox, bmoi):
+    source = sandbox.source("dot_guarded", "repo version\n")
+    expect(sandbox.run(bmoi), 0)
+    live = sandbox.write_live(".guarded", "edited live\n")
+    sandbox.state_file().unlink()
+    proc = sandbox.run(bmoi)
+    expect(proc, 3, "without records nothing may be written")
+    assert source.read_text() == "repo version\n"
+    assert live.read_text() == "edited live\n"
+    assert sandbox.backups() == []
+    expect(sandbox.run(bmoi), 3, "the retry must not invent a baseline")
+    assert live.read_text() == "edited live\n"
+
+
+def test_a_corrupt_state_file_is_moved_aside_and_drift_is_kept(sandbox, bmoi):
+    source = sandbox.source("dot_guarded", "repo version\n")
+    expect(sandbox.run(bmoi), 0)
+    live = sandbox.write_live(".guarded", "edited live\n")
+    sandbox.state_file().write_text('{"version": 1, "entries": [')
+    proc = sandbox.run(bmoi)
+    expect(proc, 3)
+    assert source.read_text() == "repo version\n"
+    assert live.read_text() == "edited live\n"
+    assert (sandbox.state / "bmoi" / "state.json.bad").is_file()
+
+
+def test_a_state_file_from_the_previous_build_still_supplies_records(sandbox, bmoi):
+    source = sandbox.source("dot_legacy", "first\n")
+    expect(sandbox.run(bmoi), 0)
+    state = json.loads(sandbox.state_file().read_text())
+    assert state["records"], "the baseline run must record the live bytes"
+    for record in state["records"]:
+        record["rendered"] = "old-render"
+    sandbox.state_file().write_text(json.dumps(state))
+    source.write_text("second\n")
+    proc = sandbox.run(bmoi)
+    expect(proc, 0, "an old state file must still decide from its records")
+    assert sandbox.live(".legacy").read_text() == "second\n"
+    assert "no saved record" not in proc.stdout
+
+
+# Folders are only created for files.
 def test_folder_mode_0700_against_0775_is_kept(sandbox, bmoi):
     sandbox.source("dot_config/dot_app.conf", "app\n")
     (sandbox.repo / "dot_config").chmod(0o775)
@@ -402,20 +478,6 @@ def test_folder_mode_0700_against_0775_is_kept(sandbox, bmoi):
     assert mode_of(live_folder) == 0o700
     assert sandbox.live(".config/.app.conf").read_text() == "app\n"
     assert LEFT_ALONE not in proc.stdout
-
-
-# Differing duplicates for one target.
-def test_duplicate_targets_keep_the_private_source(sandbox, bmoi):
-    ordinary = sandbox.source("dot_dup", "ordinary\n")
-    private = sandbox.source("private_dot_dup", "private\n", mode=0o600)
-    proc = sandbox.run(bmoi)
-    expect(proc, 0, "a duplicate target must not stop the run")
-    assert sandbox.live(".dup").read_text() == "private\n"
-    assert not ordinary.exists(), "the non-private duplicate must leave the source tree"
-    assert private.read_text() == "private\n"
-    assert any(path.read_bytes() == b"ordinary\n" for path in sandbox.backups())
-    assert sum(1 for call in sandbox.calls() if call.startswith("chezmoi:managed")) >= 2, \
-        "chezmoi must be retried once after the duplicate is moved aside"
 
 
 # PATH limits.
@@ -444,8 +506,8 @@ def test_dry_run_leaves_a_byte_identical_tree(sandbox, bmoi):
     sandbox.source("dot_plain", "repo version\n")
     sandbox.write_live(".plain", "live edit\n")
     sandbox.source("dot_new", "new\n")
-    sandbox.source("dot_app.tmpl", "os = {{ .chezmoi.os }}\n")
-    sandbox.write_live(".app", "os = {{ .chezmoi.os }}\n")
+    sandbox.write_live(".empty", "")
+    sandbox.source("dot_empty", "repo\n")
     home_before = tree(sandbox.home)
     repo_before = tree(sandbox.repo)
     state_before = tree(sandbox.state)
@@ -458,29 +520,25 @@ def test_dry_run_leaves_a_byte_identical_tree(sandbox, bmoi):
 
 
 # Second run with nothing changed.
-def test_second_run_makes_no_chezmoi_calls(sandbox, bmoi):
+def test_second_run_makes_no_changes(sandbox, bmoi):
     sandbox.source("dot_steady", "steady\n")
     first = sandbox.run(bmoi)
     expect(first, 0)
-    state_file = sandbox.state / "bmoi" / "state.json"
-    assert state_file.is_file(), "the first run must record state"
-    assert any(call.startswith("chezmoi:managed") for call in sandbox.calls())
-    sandbox.clear_calls()
+    before = tree(sandbox.repo)
     second = sandbox.run(bmoi)
     expect(second, 0)
-    assert sandbox.calls() == [], f"no chezmoi call expected on a settled tree: {sandbox.calls()}"
     assert UPDATED not in second.stdout.lower()
+    assert tree(sandbox.repo) == before
     assert_checked(second)
 
 
 # Two runs at once.
 def test_two_runs_at_once_leave_a_usable_state(sandbox, bmoi):
     sandbox.source("dot_race", "raced\n")
-    command = [str(bmoi)]
-    env = sandbox.env(TEST_SLOW_CHEZMOI="1")
-    first = subprocess.Popen(command, cwd=sandbox.home, env=env,
+    env = sandbox.env()
+    first = subprocess.Popen([str(bmoi)], cwd=sandbox.home, env=env,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    second = subprocess.Popen(command, cwd=sandbox.home, env=env,
+    second = subprocess.Popen([str(bmoi)], cwd=sandbox.home, env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     first_out, first_err = first.communicate(timeout=60)
     second_out, second_err = second.communicate(timeout=60)
@@ -488,7 +546,7 @@ def test_two_runs_at_once_leave_a_usable_state(sandbox, bmoi):
         assert proc.returncode == 0 or "lock" in (out + err).lower(), \
             f"concurrent run exit={proc.returncode}\nstdout={out}\nstderr={err}"
     assert sandbox.live(".race").read_text() == "raced\n"
-    state = json.loads((sandbox.state / "bmoi" / "state.json").read_text())
+    state = json.loads(sandbox.state_file().read_text())
     assert state["version"] == 1 and isinstance(state["records"], list)
     third = sandbox.run(bmoi)
     expect(third, 0)
@@ -507,7 +565,7 @@ def test_unreadable_working_folder_does_not_break_the_run(sandbox, bmoi):
         proc = sandbox.run(bmoi, cwd=broken)
     finally:
         broken.chmod(0o755)
-    expect(proc, 0, "child processes run in $HOME, so a dead working folder must not matter")
+    expect(proc, 0, "bmoi runs no child process, so a dead working folder must not matter")
     assert sandbox.live(".workdir").read_text() == "needs write\n"
 
 
@@ -516,22 +574,20 @@ def test_file_contents_are_never_printed(sandbox, bmoi):
     token = "PRIVATE-LIVE-TOKEN-3f9a"
     source = sandbox.source("private_dot_secret", "repo default\n", mode=0o600)
     sandbox.write_live(".secret", f"{token}\n", mode=0o600)
-    sandbox.source("encrypted_dot_vault.age", f"{token}-cipher\n")
-    sandbox.write_live(".vault.age", f"{token}-local\n")
     proc = sandbox.run(bmoi)
-    assert proc.returncode in (0, 3)
+    expect(proc, 3)
     streams = proc.stdout + proc.stderr
     assert token not in streams, f"file contents leaked: {streams!r}"
-    assert ".secret" in proc.stdout and ".vault.age" in proc.stdout
-    assert source.read_text() == f"{token}\n", "the live edit still wins"
-    assert any(path.read_bytes() == b"repo default\n" for path in sandbox.backups())
+    assert ".secret" in proc.stdout
+    assert source.read_text() == "repo default\n"
+    assert sandbox.live(".secret").read_text() == f"{token}\n"
 
 
 # Usage, help and plain output.
 def test_usage_help_and_plain_output(sandbox, bmoi):
     helped = sandbox.run(bmoi, "--help")
     expect(helped, 0)
-    assert "usage: bmoi" in helped.stdout
+    assert "usage: bmoi" in helped.stdout and "--repo" in helped.stdout
     unknown = sandbox.run(bmoi, "--bogus")
     expect(unknown, 2, "an unknown flag is a usage error")
     assert "unknown option" in (unknown.stdout + unknown.stderr)
@@ -540,3 +596,169 @@ def test_usage_help_and_plain_output(sandbox, bmoi):
     expect(plain, 0)
     assert plain.stdout.isascii() and plain.stderr.isascii()
     assert sandbox.live(".plain").read_text() == "plain\n"
+
+
+# Where the dotfiles folder comes from: --repo, then the config file.
+def test_repo_flag_wins_over_the_config_file(sandbox, bmoi):
+    other = sandbox.root / "other"
+    other.mkdir()
+    (other / "sync-paths").write_text(json.dumps(HEADER) + "\n")
+    sandbox.set_repo_config(other)
+    sandbox.source("dot_pick", "pick\n")
+    proc = sandbox.run(bmoi, "--repo", str(sandbox.repo))
+    expect(proc, 0)
+    assert sandbox.live(".pick").read_text() == "pick\n"
+    without = sandbox.run(bmoi)
+    expect(without, 1, "the empty config repo has no sync list")
+    assert "sync-paths" in without.stderr
+
+
+def test_repo_flag_equals_spelling(sandbox, bmoi):
+    sandbox.set_repo_config(sandbox.root / "missing")
+    sandbox.source("dot_pick", "pick\n")
+    proc = sandbox.run(bmoi, f"--repo={sandbox.repo}")
+    expect(proc, 0)
+    assert sandbox.live(".pick").read_text() == "pick\n"
+
+
+def test_repo_flag_without_a_folder_is_a_usage_error(sandbox, bmoi):
+    proc = sandbox.run(bmoi, "--repo")
+    expect(proc, 2)
+    assert "needs a folder" in proc.stderr
+
+
+def test_no_repo_names_the_flag_and_the_config_file(sandbox, bmoi):
+    sandbox.config_path.unlink()
+    sandbox.source("dot_pick", "pick\n")
+    proc = sandbox.run(bmoi)
+    expect(proc, 1, "with no repo set bmoi must fail clearly")
+    assert "--repo" in proc.stderr and "config.toml" in proc.stderr
+    assert not sandbox.live(".pick").exists()
+
+
+def test_config_comments_and_single_quotes_are_accepted(sandbox, bmoi):
+    sandbox.set_config(f"# my dots\n  repo = '{sandbox.repo}'  # where\n")
+    sandbox.source("dot_pick", "pick\n")
+    expect(sandbox.run(bmoi), 0)
+    assert sandbox.live(".pick").read_text() == "pick\n"
+
+
+def test_the_default_config_folder_is_used_when_xdg_is_unset(sandbox, bmoi):
+    cfg = sandbox.home / ".config" / "bmoi" / "config.toml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(f'repo = "{sandbox.repo}"\n')
+    sandbox.config_path.unlink()
+    sandbox.source("dot_pick", "pick\n")
+    proc = sandbox.run(bmoi, XDG_CONFIG_HOME="")
+    expect(proc, 0)
+    assert sandbox.live(".pick").read_text() == "pick\n"
+
+
+# The sync-paths contract: exact JSON lines, default deny, no globs.
+def test_catalog_header_must_deny_by_default(sandbox, bmoi):
+    sandbox.set_catalog_text('{"format": "exact-allowlist"}\n')
+    proc = sandbox.run(bmoi)
+    expect(proc, 1)
+    assert "sync-paths" in proc.stderr and "default" in proc.stderr
+
+
+def test_catalog_header_must_name_the_exact_allowlist_format(sandbox, bmoi):
+    sandbox.set_catalog_text('{"default": "deny", "format": "glob"}\n')
+    proc = sandbox.run(bmoi)
+    expect(proc, 1)
+    assert "format" in proc.stderr
+
+
+def test_catalog_first_line_must_be_an_object(sandbox, bmoi):
+    sandbox.set_catalog_text("[]\n")
+    proc = sandbox.run(bmoi)
+    expect(proc, 1)
+    assert "sync-paths" in proc.stderr and "line 1" in proc.stderr
+
+
+def test_a_missing_catalog_is_an_error(sandbox, bmoi):
+    (sandbox.repo / "sync-paths").unlink()
+    proc = sandbox.run(bmoi)
+    expect(proc, 1)
+    assert "sync-paths" in proc.stderr
+
+
+def test_absent_catalog_entries_are_skipped_without_deletes(sandbox, bmoi):
+    sandbox.source("dot_ok", "ok\n", listed=False)
+    sandbox.catalog("dot_missing", "gone/dot_also", "dot_ok")
+    proc = sandbox.run(bmoi)
+    expect(proc, 0)
+    assert sandbox.live(".ok").read_text() == "ok\n"
+    assert not sandbox.live(".missing").exists()
+
+
+@pytest.mark.parametrize("entry,reason", [
+    ("/etc/passwd", "absolute"),
+    ("../escape", "dot path component"),
+    ("dot_config/../../x", "dot path component"),
+    ("a/./b", "dot path component"),
+    ("", "empty path component"),
+    ("dot_config//x", "empty path component"),
+    ("dot_dir/", "empty path component"),
+])
+def test_catalog_rejects_unsafe_paths(sandbox, bmoi, entry, reason):
+    sandbox.set_catalog_text(json.dumps(HEADER) + "\n" + json.dumps(entry) + "\n")
+    proc = sandbox.run(bmoi)
+    expect(proc, 1)
+    assert reason in proc.stderr
+
+
+def test_catalog_rejects_duplicate_targets(sandbox, bmoi):
+    sandbox.source("dot_dup", "a\n", listed=False)
+    sandbox.source("private_dot_dup", "b\n", listed=False)
+    sandbox.catalog("dot_dup", "private_dot_dup")
+    proc = sandbox.run(bmoi)
+    expect(proc, 1)
+    assert "duplicates" in proc.stderr and "dot_dup" in proc.stderr
+    assert not sandbox.live(".dup").exists()
+
+
+def test_catalog_rejects_template_suffixes(sandbox, bmoi):
+    sandbox.source("dot_x.tmpl", "value = {{ .chezmoi.os }}\n", listed=False)
+    sandbox.catalog("dot_x.tmpl")
+    proc = sandbox.run(bmoi)
+    expect(proc, 1)
+    assert "dot_x.tmpl" in proc.stderr and "template" in proc.stderr
+    assert not sandbox.live(".x").exists()
+
+
+def test_catalog_rejects_unknown_unsupported_attributes(sandbox, bmoi):
+    sandbox.source("encrypted_dot_vault.age", "ciphertext\n", listed=False)
+    sandbox.catalog("encrypted_dot_vault.age")
+    proc = sandbox.run(bmoi)
+    expect(proc, 1)
+    assert "unsupported" in proc.stderr and "encrypted_dot_vault.age" in proc.stderr
+
+
+def test_catalog_rejects_a_symlinked_parent(sandbox, bmoi):
+    outside = sandbox.root / "outside"
+    outside.mkdir()
+    (outside / "x").write_text("x\n")
+    (sandbox.repo / "dot_link").symlink_to(outside)
+    sandbox.catalog("dot_link/x")
+    proc = sandbox.run(bmoi)
+    expect(proc, 1)
+    assert "symlink" in proc.stderr
+    assert not sandbox.live(".link/x").exists()
+
+
+def test_catalog_rejects_a_folder_entry(sandbox, bmoi):
+    (sandbox.repo / "dot_folder").mkdir()
+    sandbox.catalog("dot_folder")
+    proc = sandbox.run(bmoi)
+    expect(proc, 1)
+    assert "not a file" in proc.stderr
+
+
+def test_catalog_json_escapes_carry_a_newline_in_a_name(sandbox, bmoi):
+    name = "dot_config/dot_weird\nname"
+    sandbox.source(name, "newline\n", listed=False)
+    sandbox.catalog(name)
+    expect(sandbox.run(bmoi), 0)
+    live = sandbox.live(".config/.weird\nname")
+    assert live.is_file() and live.read_text() == "newline\n"

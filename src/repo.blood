@@ -32,42 +32,6 @@ pub fn import_live(home: str, repo: str, e: Entry, run_dir: str, seen: Stamp) ->
     .Done
 }
 
-pub fn merge_template(home: str, repo: str, e: Entry, rendered: [u8], run_dir: str, seen: Stamp) -> Outcome
-    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Fault } {
-    if !(e.kind is Kind.Template) { return .Kept };
-    let live: str = std.path.join(home, e.target)
-    let stat: Option<std.sys.Stat> = repo_stat(live)?
-    let st: std.sys.Stat = match stat {
-        .Some(value) => value,
-        .None => return .Raced,
-    };
-    if !repo_same_stamp(st, seen) { return .Raced };
-    let live_bytes: Vec<u8> = repo_read(live, "cannot read the live file")?
-    let template: str = std.path.join(repo, e.source)
-    repo_ensure_dir(run_dir)?
-    let base: str = std.path.join(run_dir, "merge.base")
-    repo_write_private(base, rendered, "merge base")?
-    let merged: Option<str> = repo_git_merge(home, template, base, live)?
-    let candidate: str = match merged {
-        .Some(value) => value,
-        .None => return .Kept,
-    };
-    let candidate_bytes: Vec<u8> = std.bytes.of_str(candidate)
-    let candidate_path: str = std.path.join(run_dir, "merge.candidate")
-    repo_write_private(candidate_path, candidate_bytes.view_of(), "merge candidate")?
-    let rendered_live: Option<str> = repo_render(home, candidate_path)?
-    let wanted: str = match rendered_live {
-        .Some(value) => value,
-        .None => return .Kept,
-    };
-    let wanted_bytes: Vec<u8> = std.bytes.of_str(wanted)
-    if !std.bytes.eq(wanted_bytes.view_of(), live_bytes.view_of()) { return .Kept };
-    if !repo_live_stable(live, seen)? { return .Raced };
-    backup(repo, e.source, run_dir)?
-    repo_write_repo(std.path.join(repo, e.source), candidate_bytes)?
-    .Done
-}
-
 /// The current `lstat` of `path`, or `None` when nothing is there.
 priv fn repo_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Fault } {
     try {
@@ -171,40 +135,5 @@ priv fn repo_write_repo(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { 
         std.sys.Fs.write(path, bytes)?
     } catch {
         std.sys.IoError { path: p, .. } => fail Fault { path: p, what: "cannot write the repo file" },
-    }
-}
-
-/// `git merge-file -p TEMPLATE BASE LIVE`, or `None` when the three overlap.
-priv fn repo_git_merge(home: str, template: str, base: str, live: str) -> Option<str> needs { std.sys.Process } fails { Fault } {
-    let cmd: std.sys.Command = std.sys.command("git")
-    std.sys.arg(mut cmd, "merge-file")
-    std.sys.arg(mut cmd, "-p")
-    std.sys.arg(mut cmd, template)
-    std.sys.arg(mut cmd, base)
-    std.sys.arg(mut cmd, live)
-    std.sys.in_dir(mut cmd, home)
-    try {
-        let out: std.sys.Output = std.sys.Process.run(cmd)?
-        .Some(out.stdout.clone())
-    } catch {
-        std.sys.Nonzero { .. } => .None,
-        std.sys.IoError { path, .. } => fail Fault { path: path, what: "cannot run git merge-file" },
-    }
-}
-
-/// Renders `candidate` with chezmoi, or `None` when chezmoi refuses it.
-priv fn repo_render(home: str, candidate: str) -> Option<str> needs { std.sys.Process } fails { Fault } {
-    let cmd: std.sys.Command = std.sys.command("sh")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, r#"exec chezmoi execute-template < "$1""#)
-    std.sys.arg(mut cmd, "sh")
-    std.sys.arg(mut cmd, candidate)
-    std.sys.in_dir(mut cmd, home)
-    try {
-        let out: std.sys.Output = std.sys.Process.run(cmd)?
-        .Some(out.stdout.clone())
-    } catch {
-        std.sys.Nonzero { .. } => .None,
-        std.sys.IoError { path, .. } => fail Fault { path: path, what: "cannot render the merged template" },
     }
 }

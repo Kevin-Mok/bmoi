@@ -2,22 +2,41 @@
 namespace bmoi
 
 /// The text `--help` prints.
-pub const HELP: str = "usage: bmoi [--dry-run] [--plain] [-h|--help] [PATH...]\n"
+pub const HELP: str = "usage: bmoi [--repo DIR] [--dry-run] [--plain] [-h|--help] [PATH...]\n"
 
 /// An unknown flag fails with `path` set to the flag and `what` set to `unknown option`.
 pub fn parse_args(args: Vec<str>, plain_env: bool) -> Options fails { Fault } {
-    let o: Options = Options { dry_run: false, plain: plain_env, help: false, paths: [] }
-    for a in args {
-        if a == "--dry-run" {
+    let o: Options = Options { dry_run: false, plain: plain_env, help: false, paths: [], repo: "" }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--repo" {
+            if i + 1u64 >= args.len() {
+                fail Fault { path: "--repo", what: "needs a folder" }
+            }
+            o.repo = args[i + 1u64].clone()
+            i += 2u64
+        } else if a.starts_with("--repo=") {
+            let value: str = a[7u64..a.len].clone()
+            if value.is_empty() {
+                fail Fault { path: "--repo", what: "needs a folder" }
+            }
+            o.repo = value
+            i += 1u64
+        } else if a == "--dry-run" {
             o.dry_run = true
+            i += 1u64
         } else if a == "--plain" {
             o.plain = true
+            i += 1u64
         } else if a == "-h" || a == "--help" {
             o.help = true
+            i += 1u64
         } else if a.starts_with("-") {
             fail Fault { path: a.clone(), what: "unknown option" }
         } else {
             o.paths.push(a.clone())
+            i += 1u64
         }
     }
     o
@@ -34,19 +53,6 @@ pub fn lines(s: Summary, plain: bool) -> Vec<str> {
         if s.imported.len() != 1u64 { line.push("s") }
         line.push(" to the repo: ")
         line.push(names_list(s.imported))
-        out.push(line)
-    }
-    if !s.merged.is_empty() {
-        let line: str = head_word(plain, "🔀", if s.dry_run { "would merge " } else { "merged " })
-        line.push_u64(s.merged.len())
-        line.push(" live edit")
-        if s.merged.len() != 1u64 { line.push("s") }
-        if s.merged.len() == 1u64 {
-            line.push(" into its template: ")
-        } else {
-            line.push(" into their templates: ")
-        }
-        line.push(names_list(s.merged))
         out.push(line)
     }
     if !s.updated.is_empty() {

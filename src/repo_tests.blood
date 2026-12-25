@@ -1,4 +1,4 @@
-/// Tests for `repo`: backups, live imports, and template merges. Never touches the real home.
+/// Tests for `repo`: backups and live imports. Never touches the real home.
 namespace bmoi
 
 /// The stamp `seen` for a file on disk now.
@@ -130,109 +130,6 @@ test "import_live reports Raced and writes nothing when live changed since seen"
         let e: Entry = repo_test_entry(target, source, .File)
         assert import_live(home, repo, e, run, seen)? is Outcome.Raced
         assert std.sys.Fs.read_text(repo_path)? == "repo old\n"
-        assert !std.sys.Fs.exists(std.path.join(run, source))?
-    }
-}
-
-test "merge_template merges a clean live edit into its template and backs it up" {
-    provide { std.sys.Host, std.os.Libc } {
-        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("repo-merge")?
-        defer std.r#test.TempDir.close_quiet(move d)
-        let home: str = std.r#test.TempDir.join(d, "home")?
-        let repo: str = std.r#test.TempDir.join(d, "repo")?
-        let run: str = std.r#test.TempDir.join(d, "run")?
-        std.sys.Fs.make_dir_all(repo)?
-        let source: str = "dot_Xresources.tmpl"
-        let target: str = ".Xresources"
-        let repo_path: str = std.path.join(repo, source)
-        let live_path: str = std.path.join(home, target)
-        let template: str = "Hello {{ \"Bob\" }}\nunchanged\nworld\n"
-        let rendered: str = "Hello Bob\nunchanged\nworld\n"
-        repo_test_put(repo_path, template)?
-        repo_test_put(live_path, "Hello Bob\nunchanged\nworld!\n")?
-        let seen: Stamp = repo_test_stamp(live_path)?
-        let e: Entry = repo_test_entry(target, source, .Template)
-        let base: Vec<u8> = std.bytes.of_str(rendered)
-        assert merge_template(home, repo, e, base.view_of(), run, seen)? is Outcome.Done
-        assert std.sys.Fs.read_text(repo_path)? == "Hello {{ \"Bob\" }}\nunchanged\nworld!\n"
-        assert std.sys.Fs.read_text(std.path.join(run, source))? == template
-    }
-}
-
-test "merge_template leaves both files alone when the edit overlaps the template" {
-    provide { std.sys.Host, std.os.Libc } {
-        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("repo-overlap")?
-        defer std.r#test.TempDir.close_quiet(move d)
-        let home: str = std.r#test.TempDir.join(d, "home")?
-        let repo: str = std.r#test.TempDir.join(d, "repo")?
-        let run: str = std.r#test.TempDir.join(d, "run")?
-        std.sys.Fs.make_dir_all(repo)?
-        let source: str = "dot_Xresources.tmpl"
-        let target: str = ".Xresources"
-        let repo_path: str = std.path.join(repo, source)
-        let live_path: str = std.path.join(home, target)
-        let template: str = "Hello {{ \"Bob\" }}\nkeep\n"
-        let rendered: str = "Hello Bob\nkeep\n"
-        repo_test_put(repo_path, template)?
-        repo_test_put(live_path, "Hello Alice\nkeep\n")?
-        let seen: Stamp = repo_test_stamp(live_path)?
-        let e: Entry = repo_test_entry(target, source, .Template)
-        let base: Vec<u8> = std.bytes.of_str(rendered)
-        assert merge_template(home, repo, e, base.view_of(), run, seen)? is Outcome.Kept
-        assert std.sys.Fs.exists(std.path.join(run, "merge.base"))?
-        assert std.sys.Fs.read_text(repo_path)? == template
-        assert !std.sys.Fs.exists(std.path.join(run, source))?
-    }
-}
-
-test "merge_template rejects a merged template that does not render to the live bytes" {
-    provide { std.sys.Host, std.os.Libc } {
-        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("repo-render")?
-        defer std.r#test.TempDir.close_quiet(move d)
-        let home: str = std.r#test.TempDir.join(d, "home")?
-        let repo: str = std.r#test.TempDir.join(d, "repo")?
-        let run: str = std.r#test.TempDir.join(d, "run")?
-        std.sys.Fs.make_dir_all(repo)?
-        let source: str = "dot_Xresources.tmpl"
-        let target: str = ".Xresources"
-        let repo_path: str = std.path.join(repo, source)
-        let live_path: str = std.path.join(home, target)
-        let template: str = "Hi {{ \"NAME\" }}\nunchanged\nworld\n"
-        let rendered: str = "Hi NAME\nunchanged\nworld\n"
-        repo_test_put(repo_path, template)?
-        repo_test_put(live_path, "Hi NAME\nunchanged\nworld {{ \"x\" }}!\n")?
-        let seen: Stamp = repo_test_stamp(live_path)?
-        let e: Entry = repo_test_entry(target, source, .Template)
-        let base: Vec<u8> = std.bytes.of_str(rendered)
-        assert merge_template(home, repo, e, base.view_of(), run, seen)? is Outcome.Kept
-        assert std.sys.Fs.exists(std.path.join(run, "merge.base"))?
-        assert std.sys.Fs.exists(std.path.join(run, "merge.candidate"))?
-        assert std.sys.Fs.read_text(repo_path)? == template
-    }
-}
-
-test "merge_template reports Raced and writes nothing when live changed since seen" {
-    provide { std.sys.Host, std.os.Libc } {
-        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("repo-merge-raced")?
-        defer std.r#test.TempDir.close_quiet(move d)
-        let home: str = std.r#test.TempDir.join(d, "home")?
-        let repo: str = std.r#test.TempDir.join(d, "repo")?
-        let run: str = std.r#test.TempDir.join(d, "run")?
-        std.sys.Fs.make_dir_all(repo)?
-        let source: str = "dot_Xresources.tmpl"
-        let target: str = ".Xresources"
-        let repo_path: str = std.path.join(repo, source)
-        let live_path: str = std.path.join(home, target)
-        let template: str = "Hello {{ \"Bob\" }}\nunchanged\nworld\n"
-        let rendered: str = "Hello Bob\nunchanged\nworld\n"
-        repo_test_put(repo_path, template)?
-        repo_test_put(live_path, "Hello Bob\nunchanged\nworld!\n")?
-        let seen: Stamp = repo_test_stamp(live_path)?
-        repo_test_put(live_path, "Hello Bob\nunchanged\nworld? again\n")?
-        let e: Entry = repo_test_entry(target, source, .Template)
-        let base: Vec<u8> = std.bytes.of_str(rendered)
-        assert merge_template(home, repo, e, base.view_of(), run, seen)? is Outcome.Raced
-        assert std.sys.Fs.read_text(repo_path)? == template
         assert !std.sys.Fs.exists(std.path.join(run, source))?
     }
 }

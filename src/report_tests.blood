@@ -7,11 +7,9 @@ priv fn joined(xs: Vec<str>) -> str {
     std.text.join(xs, "\n")
 }
 
-/// The summary behind the worked example: 2 imports, 1 merge, 14 updates, 1 kept file,
-/// 3232 files in 0.06 s.
+/// The summary behind the worked example: 2 imports, 14 updates, 1 kept file, 3232 files in 0.06 s.
 priv fn example() -> Summary {
     let imported: Vec<str> = [".config/a.conf", ".config/b.conf"]
-    let merged: Vec<str> = [".Xresources"]
     let updated: Vec<str> = [
         ".codex/references/cli-and-shell.md",
         "assets/x.png",
@@ -29,11 +27,10 @@ priv fn example() -> Summary {
         "tasks/lessons.md",
     ]
     let kept: Vec<Fault> = [
-        Fault { path: ".Xresources", what: "edit overlaps template code; merge into /abs/dot_Xresources.tmpl" },
+        Fault { path: ".Xresources", what: "no saved record of its last sync; compare with /abs/dot_Xresources" },
     ]
     Summary {
         imported: imported,
-        merged: merged,
         updated: updated,
         kept: kept,
         failed: [],
@@ -43,10 +40,9 @@ priv fn example() -> Summary {
     }
 }
 
-priv fn only(updated: Vec<str>, imported: Vec<str>, merged: Vec<str>) -> Summary {
+priv fn only(updated: Vec<str>, imported: Vec<str>) -> Summary {
     Summary {
         imported: imported.clone(),
-        merged: merged.clone(),
         updated: updated.clone(),
         kept: [],
         failed: [],
@@ -56,16 +52,15 @@ priv fn only(updated: Vec<str>, imported: Vec<str>, merged: Vec<str>) -> Summary
     }
 }
 
-test "the worked example prints exactly those five lines with emoji" {
+test "the worked example prints exactly those four lines with emoji" {
     let got: Vec<str> = lines(example(), false)
     let want: Vec<str> = [
         "📥 saved 2 live edits to the repo: .config/a.conf, .config/b.conf",
-        "🔀 merged 1 live edit into its template: .Xresources",
         "📤 updated 14 files: .codex/references/cli-and-shell.md, assets/x.png, docs/y.md, +11 more",
-        "⚠️ left alone .Xresources: edit overlaps template code; merge into /abs/dot_Xresources.tmpl",
+        "⚠️ left alone .Xresources: no saved record of its last sync; compare with /abs/dot_Xresources",
         "🔎 3232 files checked in 0.06s",
     ]
-    assert got.len() == 5u64
+    assert got.len() == 4u64
     assert joined(got) == joined(want)
 }
 
@@ -73,9 +68,8 @@ test "plain output drops every emoji and keeps the words" {
     let got: Vec<str> = lines(example(), true)
     let want: Vec<str> = [
         "saved 2 live edits to the repo: .config/a.conf, .config/b.conf",
-        "merged 1 live edit into its template: .Xresources",
         "updated 14 files: .codex/references/cli-and-shell.md, assets/x.png, docs/y.md, +11 more",
-        "left alone .Xresources: edit overlaps template code; merge into /abs/dot_Xresources.tmpl",
+        "left alone .Xresources: no saved record of its last sync; compare with /abs/dot_Xresources",
         "3232 files checked in 0.06s",
     ]
     assert joined(got) == joined(want)
@@ -87,48 +81,46 @@ test "a dry run says would on every action line and keeps the checked line as it
     let got: Vec<str> = lines(s, false)
     let want: Vec<str> = [
         "📥 would save 2 live edits to the repo: .config/a.conf, .config/b.conf",
-        "🔀 would merge 1 live edit into its template: .Xresources",
         "📤 would update 14 files: .codex/references/cli-and-shell.md, assets/x.png, docs/y.md, +11 more",
-        "⚠️ left alone .Xresources: edit overlaps template code; merge into /abs/dot_Xresources.tmpl",
+        "⚠️ left alone .Xresources: no saved record of its last sync; compare with /abs/dot_Xresources",
         "🔎 3232 files checked in 0.06s",
     ]
     assert joined(got) == joined(want)
     let plain: Vec<str> = lines(s, true)
-    assert plain.len() == 5u64
+    assert plain.len() == 4u64
     assert plain[0] == "would save 2 live edits to the repo: .config/a.conf, .config/b.conf"
-    assert plain[2] == "would update 14 files: .codex/references/cli-and-shell.md, assets/x.png, docs/y.md, +11 more"
+    assert plain[1] == "would update 14 files: .codex/references/cli-and-shell.md, assets/x.png, docs/y.md, +11 more"
 }
 
 test "each group names at most three entries and counts the rest" {
     let updated: Vec<str> = ["a", "b", "c", "d", "e"]
     let imported: Vec<str> = [".config/a.conf", ".config/b.conf", ".config/c.conf", ".config/d.conf"]
-    let merged: Vec<str> = []
-    let got: Vec<str> = lines(only(updated, imported, merged), false)
+    let got: Vec<str> = lines(only(updated, imported), false)
     assert got.len() == 3u64
     assert got[0] == "📥 saved 4 live edits to the repo: .config/a.conf, .config/b.conf, .config/c.conf, +1 more"
     assert got[1] == "📤 updated 5 files: a, b, c, +2 more"
 
     let three: Vec<str> = ["a", "b", "c"]
-    let exact: Vec<str> = lines(only(three, [], []), false)
+    let exact: Vec<str> = lines(only(three, []), false)
     assert exact.len() == 2u64
     assert exact[0] == "📤 updated 3 files: a, b, c"
 }
 
-test "counts read as English in both numbers: one edit, one file, two edits, two templates" {
-    let one_edit: Vec<str> = lines(only(["x"], [".config/a.conf"], []), false)
+test "counts read as English in both numbers: one edit, one file, two edits" {
+    let one_edit: Vec<str> = lines(only(["x"], [".config/a.conf"]), false)
     assert one_edit[0] == "📥 saved 1 live edit to the repo: .config/a.conf"
     assert one_edit[1] == "📤 updated 1 file: x"
 
-    let two_merges: Vec<str> = lines(only([], [], [".Xresources", ".Xdefaults"]), false)
-    assert two_merges.len() == 2u64
-    assert two_merges[0] == "🔀 merged 2 live edits into their templates: .Xresources, .Xdefaults"
-    assert two_merges[1] == "🔎 4 files checked in 0.01s"
+    let two_edits: Vec<str> = lines(only([], [".a", ".b"]), false)
+    assert two_edits.len() == 2u64
+    assert two_edits[0] == "📥 saved 2 live edits to the repo: .a, .b"
+    assert two_edits[1] == "🔎 4 files checked in 0.01s"
 }
 
 test "exit code 0 when every file settled" {
-    let settled: Summary = only(["x"], [".config/a.conf"], [])
+    let settled: Summary = only(["x"], [".config/a.conf"])
     assert exit_code(settled) == 0u8
-    assert exit_code(only([], [], [])) == 0u8
+    assert exit_code(only([], [])) == 0u8
 }
 
 test "exit code 1 when a file failed, even if others were left alone" {
@@ -143,7 +135,7 @@ test "exit code 1 when a file failed, even if others were left alone" {
 
 test "exit code 3 when the run finished but some live files were left alone" {
     assert exit_code(example()) == 3u8
-    let kept_only: Summary = only([], [], [])
+    let kept_only: Summary = only([], [])
     kept_only.kept = [Fault { path: ".config/y", what: "is a folder" }]
     assert exit_code(kept_only) == 3u8
 }
@@ -152,9 +144,9 @@ test "failed files print with their reason, after the kept ones and before the c
     let s: Summary = example()
     s.failed = [Fault { path: ".config/x", what: "cannot read" }]
     let got: Vec<str> = lines(s, false)
-    assert got.len() == 6u64
-    assert got[4] == "❌ failed .config/x: cannot read"
-    assert got[5] == "🔎 3232 files checked in 0.06s"
+    assert got.len() == 5u64
+    assert got[3] == "❌ failed .config/x: cannot read"
+    assert got[4] == "🔎 3232 files checked in 0.06s"
     let many: Summary = example()
     many.failed = [
         Fault { path: "a", what: "cannot read" },
@@ -163,14 +155,14 @@ test "failed files print with their reason, after the kept ones and before the c
         Fault { path: "d", what: "is a folder" },
     ]
     let capped: Vec<str> = lines(many, true)
-    assert capped.len() == 9u64
-    assert capped[4] == "failed a: cannot read"
-    assert capped[7] == "failed 1 more"
-    assert capped[8] == "3232 files checked in 0.06s"
+    assert capped.len() == 8u64
+    assert capped[3] == "failed a: cannot read"
+    assert capped[6] == "failed 1 more"
+    assert capped[7] == "3232 files checked in 0.06s"
 }
 
 test "an empty run still reports what it checked and exits 0" {
-    let s: Summary = only([], [], [])
+    let s: Summary = only([], [])
     let got: Vec<str> = lines(s, false)
     assert got.len() == 1u64
     assert got[0] == "🔎 4 files checked in 0.01s"
@@ -191,20 +183,37 @@ test "an unknown flag is a usage fault that names the flag and never quotes itse
 }
 
 test "parse_args reads every flag, keeps paths in order and honours CLI_PLAIN" {
-    let o: Options = parse_args(["--dry-run", "--plain", "-h", "a.conf", ".config"], false) ?? Options { dry_run: false, plain: false, help: false, paths: [] }
+    let empty: Options = Options { dry_run: false, plain: false, help: false, paths: [], repo: "" }
+    let o: Options = parse_args(["--dry-run", "--plain", "-h", "a.conf", ".config"], false) ?? empty
     assert o.dry_run && o.plain && o.help
     assert o.paths.len() == 2u64
     assert o.paths[0] == "a.conf"
     assert o.paths[1] == ".config"
-    let env: Options = parse_args([], true) ?? Options { dry_run: false, plain: false, help: false, paths: [] }
+    assert o.repo == ""
+    let env: Options = parse_args([], true) ?? empty
     assert env.plain && !env.dry_run && !env.help && env.paths.len() == 0u64
-    let bare: Options = parse_args([], false) ?? Options { dry_run: false, plain: false, help: false, paths: [] }
+    let bare: Options = parse_args([], false) ?? empty
     assert !bare.plain
 }
 
+test "parse_args reads --repo in both spellings and keeps the other paths" {
+    let empty: Options = Options { dry_run: false, plain: false, help: false, paths: [], repo: "" }
+    let spaced: Options = parse_args(["--repo", "/srv/dots", "a.conf"], false) ?? empty
+    assert spaced.repo == "/srv/dots"
+    assert spaced.paths.len() == 1u64 && spaced.paths[0] == "a.conf"
+    let joined: Options = parse_args(["--repo=/srv/other", "--dry-run"], false) ?? empty
+    assert joined.repo == "/srv/other" && joined.dry_run
+    let missing: bool = try {
+        let _ = parse_args(["--repo"], false)?
+        false
+    } catch { Fault { path, what } => path == "--repo" && what == "needs a folder" }
+    assert missing
+}
+
 test "help text is the documented usage line" {
-    assert HELP == "usage: bmoi [--dry-run] [--plain] [-h|--help] [PATH...]\n"
-    let o: Options = parse_args(["--help"], false) ?? Options { dry_run: false, plain: false, help: false, paths: [] }
+    assert HELP == "usage: bmoi [--repo DIR] [--dry-run] [--plain] [-h|--help] [PATH...]\n"
+    let empty: Options = Options { dry_run: false, plain: false, help: false, paths: [], repo: "" }
+    let o: Options = parse_args(["--help"], false) ?? empty
     assert o.help
     assert !o.plain && !o.dry_run
 }

@@ -1,7 +1,9 @@
 /// Picks the one action for a managed file. Pure: the first matching row of its table wins.
 namespace bmoi
 
-pub fn decide(e: Entry, want: Snap, live: Snap, last: str) -> Action {
+/// `known` is the hash the last run recorded for the live file, or `None` when no usable
+/// record exists. Without one, a differing live file is never guessed to be an edit.
+pub fn decide(e: Entry, want: Snap, live: Snap, known: Option<str>) -> Action {
     // Row 1 (same inode) is handled before this call; nothing in the repo wins anything.
     if want.live == .Missing { return .Same }
     // Row 2: an empty repo file is never created.
@@ -22,12 +24,15 @@ pub fn decide(e: Entry, want: Snap, live: Snap, last: str) -> Action {
         if exec_ok && owner_ok { return .Same }
         return .FixMode
     }
-    // Row 7.
+    // Row 7: differing bytes with no recorded baseline are reported, never written.
+    let last: str = match known {
+        .Some(value) => value,
+        .None => return .KeepNoBaseline,
+    }
+    // Row 8: a live file that was empty after a recorded sync is refilled.
     if live.len == 0 { return .WriteLive }
-    // Row 8: an empty `last` counts as edited.
-    if !last.is_empty() && last == live.hash { return .WriteLive }
-    // Row 9.
-    if e.kind == .Template { return .MergeTemplate }
-    // Row 10.
+    // Row 9: the live file still holds what the repo held last time, so the repo changed.
+    if last == live.hash { return .WriteLive }
+    // Row 10: the live file itself changed.
     .Import
 }

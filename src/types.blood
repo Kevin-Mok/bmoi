@@ -8,7 +8,7 @@ pub enum Kind { File, Link, Template, Unsupported }
 pub enum Live { Missing, File, Link, Other }
 
 @derive(std.Eq, std.Show, Copy)
-pub enum Action { Same, WriteLive, FixMode, Import, MergeTemplate, KeepType, KeepUnsupported }
+pub enum Action { Same, WriteLive, FixMode, Import, KeepType, KeepUnsupported, KeepNoBaseline }
 
 /// `Kept`: left alone on purpose. `Raced`: the file changed since it was looked at, nothing written.
 @derive(std.Eq, std.Show, Copy)
@@ -28,7 +28,7 @@ pub struct Snap { pub live: Live, pub hash: str, pub len: u64, pub mode: u32 }
 pub struct Snapped { pub snap: Snap, pub stamp: Stamp }
 
 @derive(std.Eq, std.Show, std.Json)
-pub struct Record { pub target: str, pub last: str, pub live: Stamp, pub source: Stamp, pub rendered: str }
+pub struct Record { pub target: str, pub last: str, pub live: Stamp, pub source: Stamp }
 
 @derive(std.Eq, std.Show, std.Json)
 pub struct State {
@@ -45,12 +45,11 @@ pub struct State {
 pub struct Fault { pub path: str, pub what: str }
 
 @derive(std.Eq, std.Show)
-pub struct Options { pub dry_run: bool, pub plain: bool, pub help: bool, pub paths: Vec<str> }
+pub struct Options { pub dry_run: bool, pub plain: bool, pub help: bool, pub paths: Vec<str>, pub repo: str }
 
 @derive(std.Eq, std.Show)
 pub struct Summary {
     pub imported: Vec<str>,
-    pub merged: Vec<str>,
     pub updated: Vec<str>,
     pub kept: Vec<Fault>,
     pub failed: Vec<Fault>,

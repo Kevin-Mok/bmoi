@@ -1,11 +1,8 @@
-/// Entry point: lock, load, scan, decide, act, save, print.
+/// Entry point: lock, load, list, decide, act, save, print.
 namespace bmoi
 
 /// Where one run reads and writes. `run_dir` receives backups.
 priv struct Place { home: str, repo: str, run_dir: str, state_path: str, dry_run: bool }
-
-/// Rendered templates by target, filled on demand: each chezmoi call costs about half a second.
-priv struct Rendered { bytes: Map<str, Vec<u8>> }
 
 priv fn main_fault(e: std.sys.IoError) -> Fault { Fault { path: e.path.clone(), what: "${e.kind}" } }
 
@@ -33,18 +30,12 @@ priv fn any_selected(entries: Vec<Entry>, home: str, repo: str, full: str) -> bo
     false
 }
 
-/// Whether a stamp still describes the same bytes.
-priv fn same_bytes(a: Stamp, b: Stamp) -> bool {
-    a.hash == b.hash && a.len == b.len && a.mtime == b.mtime && a.ctime == b.ctime && a.inode == b.inode
-}
-
 /// Live and repo path are one file, reached through a linked folder or a hard link.
 priv fn same_file(a: Stamp, b: Stamp) -> bool { a.inode != 0 && a.inode == b.inode && a.ctime == b.ctime && a.len == b.len }
 
 priv fn tally(mut s: Summary, a: Action, target: str) {
     match a {
         .Import => s.imported.push(target.clone()),
-        .MergeTemplate => s.merged.push(target.clone()),
         _ => s.updated.push(target.clone()),
     }
 }
@@ -53,7 +44,7 @@ priv fn why_kept(a: Action, e: Entry, repo: str) -> str {
     match a {
         .KeepType => "live and repo differ in type; compare with $repo/${e.source}",
         .KeepUnsupported => "its repo name uses an attribute bmoi does not handle: $repo/${e.source}",
-        .MergeTemplate => "edit overlaps template code; merge into $repo/${e.source}",
+        .KeepNoBaseline => "no saved record of its last sync; compare with $repo/${e.source}",
         _ => "changed while syncing; run bmoi again",
     }
 }
@@ -69,84 +60,74 @@ priv fn open_run_dir(dir: str) needs { std.sys.Fs } fails { Fault } {
     }
 }
 
-/// Drops merge scratch files, then the folder itself when no backup was made in it.
+/// Drops the folder when no backup was made in it.
 priv fn tidy_run_dir(dir: str) needs { std.sys.Fs } {
-    let _ = try std.sys.Fs.remove("$dir/merge.base")
-    let _ = try std.sys.Fs.remove("$dir/merge.candidate")
     let left = try { std.sys.Fs.list(dir)?.len() } catch { std.sys.IoError { .. } => 1 }
     if left == 0 { let _ = try std.sys.Fs.remove_tree(dir) }
 }
 
 /// The bytes `e` should have live.
-priv fn wanted_bytes(pl: Place, e: Entry, want: Snap, mut r: Rendered) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { Fault } {
-    match e.kind {
-        .Link => std.bytes.of_str(want.hash),
-        .Template => {
-            if r.bytes.lookup(e.target) is .Some(b) { return b }
-            let out = render(pl.home, [e.target.clone()])?
-            let one = out.get_cloned(0) ?? []
-            r.bytes.insert(e.target.clone(), one.clone())
-            one
-        },
-        _ => try { std.sys.Fs.read("${pl.repo}/${e.source}")? } catch { x => fail main_fault(x) },
-    }
+priv fn wanted_bytes(pl: Place, e: Entry, want: Snap) -> Vec<u8> needs { std.sys.Fs } fails { Fault } {
+    if e.kind is .Link { return std.bytes.of_str(want.hash) }
+    try { std.sys.Fs.read("${pl.repo}/${e.source}")? } catch { x => fail main_fault(x) }
 }
 
-priv fn act(pl: Place, e: Entry, a: Action, want: Snap, seen: Snapped, seen_source: Stamp, mut r: Rendered) -> Outcome
-    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Fault } {
-    if a is .Import || a is .MergeTemplate { open_run_dir(pl.run_dir)? }
+priv fn act(pl: Place, e: Entry, a: Action, want: Snap, seen: Snapped) -> Outcome
+    needs { std.sys.Fs, std.os.Libc } fails { Fault } {
+    if a is .Import { open_run_dir(pl.run_dir)? }
     match a {
-        .WriteLive => { let b = wanted_bytes(pl, e, want, mut r)?; write_live(pl.home, e, b, seen.stamp)? },
+        .WriteLive => { let b = wanted_bytes(pl, e, want)?; write_live(pl.home, e, b, seen.stamp)? },
         .FixMode => fix_mode(pl.home, e, seen.stamp)?,
         .Import => import_live(pl.home, pl.repo, e, pl.run_dir, seen.stamp)?,
-        .MergeTemplate => { let b = wanted_bytes(pl, e, want, mut r)?; merge_template(pl.home, pl.repo, e, b, pl.run_dir, seen.stamp)? },
         _ => Outcome.Kept,
     }
 }
 
 /// Settles one file. Returns its new record, or `None` when it changed underneath us.
-priv fn settle(pl: Place, e: Entry, old: Record, saved_at: i64, mut r: Rendered, mut s: Summary) -> Option<Record>
-    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Fault } {
+priv fn settle(pl: Place, e: Entry, old: Record, saved_at: i64, mut s: Summary) -> Option<Record>
+    needs { std.sys.Fs, std.os.Libc } fails { Fault } {
     let live_path = "${pl.home}/${e.target}"
     let source_path = "${pl.repo}/${e.source}"
     let src = snap_source(source_path, e.kind, old.source, saved_at)?
     let live = snap_live(live_path, old.live, saved_at)?
     if same_file(src.stamp, live.stamp) {
-        return .Some(Record { target: e.target.clone(), last: live.snap.hash.clone(), live: live.stamp.clone(), source: src.stamp.clone(), rendered: old.rendered.clone() })
+        return .Some(Record { target: e.target.clone(), last: live.snap.hash.clone(), live: live.stamp.clone(), source: src.stamp.clone() })
     }
-    settle_changed(pl, e, old, src, live, mut r, mut s)?
+    settle_changed(pl, e, old, src, live, mut s)?
 }
 
-priv fn settle_changed(pl: Place, e: Entry, old: Record, src: Snapped, live: Snapped, mut r: Rendered, mut s: Summary) -> Option<Record>
-    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Fault } {
+priv fn settle_changed(pl: Place, e: Entry, old: Record, src: Snapped, live: Snapped, mut s: Summary) -> Option<Record>
+    needs { std.sys.Fs, std.os.Libc } fails { Fault } {
     let want: Snap = src.snap.clone()
-    let rendered: str = ""
-    if e.kind is .Template && want.len > 0 {
-        rendered = old.rendered.clone()
-        if rendered.is_empty() || !same_bytes(src.stamp, old.source) { rendered = hex_digest(wanted_bytes(pl, e, want, mut r)?) }
-        want.hash = rendered.clone()
-    }
     // A live link to a file with the wanted bytes is already right. A dead link reads as different.
     let now = live.snap.clone()
     if now.live is .Link && want.live is .File {
         let through = try { std.sys.Fs.read("${pl.home}/${e.target}")? } catch { std.sys.IoError { .. } => [] }
         if hex_digest(through) == want.hash { now.hash = want.hash.clone() }
     }
-    // chezmoi's own records hold a hash of a link's text; snapshots hold the text.
-    let known = if e.kind is .Link && old.last == hex_digest(std.bytes.of_str(live.snap.hash)) { live.snap.hash.clone() } else { old.last.clone() }
+    // `last` is the hash of the live bytes after the last sync. A missing or empty value is no
+    // baseline at all. Migrated chezmoi records hold a hash of a link's text, so they are read
+    // back as the text itself before they can count as one.
+    let known: Option<str> = if old.last.is_empty() {
+        Option.None
+    } else if e.kind is .Link && old.last == hex_digest(std.bytes.of_str(live.snap.hash)) {
+        Option.Some(live.snap.hash.clone())
+    } else {
+        Option.Some(old.last.clone())
+    }
     let a = decide(e, want, now, known)
     let last = match a {
         .Same => if want.len == 0 { old.last.clone() } else { live.snap.hash.clone() },
         _ => old.last.clone(),
     }
-    let rec = Record { target: e.target.clone(), last: last, live: live.stamp.clone(), source: src.stamp.clone(), rendered: rendered.clone() }
+    let rec = Record { target: e.target.clone(), last: last, live: live.stamp.clone(), source: src.stamp.clone() }
     if a is .Same { return .Some(rec) }
-    if a is .KeepType || a is .KeepUnsupported {
+    if a is .KeepType || a is .KeepUnsupported || a is .KeepNoBaseline {
         s.kept.push(Fault { path: e.target.clone(), what: why_kept(a, e, pl.repo) })
         return .Some(rec)
     }
     if pl.dry_run { tally(mut s, a, e.target); return .Some(rec) }
-    match act(pl, e, a, want, live, src.stamp, mut r)? {
+    match act(pl, e, a, want, live)? {
         .Raced => { return .None },
         .Kept => { s.kept.push(Fault { path: e.target.clone(), what: why_kept(a, e, pl.repo) }); return .Some(rec) },
         .Done => {},
@@ -157,26 +138,7 @@ priv fn settle_changed(pl: Place, e: Entry, old: Record, src: Snapped, live: Sna
     rec.last = live2.snap.hash.clone()
     rec.live = live2.stamp.clone()
     rec.source = src2.stamp.clone()
-    if e.kind is .Template { rec.rendered = live2.snap.hash.clone() }
     .Some(rec)
-}
-
-/// Asks chezmoi what it manages. Only if that fails are duplicate sources moved to the backup.
-priv fn catalog_of(pl: Place, sources: Vec<str>) -> Vec<Entry> needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Fault } {
-    let first: Result<Vec<Entry>, Fault> = try managed(pl.home, pl.repo)
-    match first {
-        .Ok(v) => v,
-        .Err(f) => {
-            let extra = duplicates(sources)
-            if pl.dry_run || extra.is_empty() { fail f }
-            open_run_dir(pl.run_dir)?
-            for d in extra {
-                backup(pl.repo, d, pl.run_dir)?
-                try { std.sys.Fs.remove("${pl.repo}/$d")? } catch { x => fail main_fault(x) }
-            }
-            managed(pl.home, pl.repo)?
-        },
-    }
 }
 
 /// A state file is only read during a dry run, never moved aside.
@@ -187,25 +149,45 @@ priv fn old_state(pl: Place) -> Option<State> needs { std.sys.Fs } fails { Fault
     if got is .Some(st) && st.version == STATE_VERSION { got } else { .None }
 }
 
+/// A key over the catalog text, kept in the state file only to explain the last run.
+priv fn catalog_key(text: str) -> str { hex_digest(std.bytes.of_str(text)) }
+
+/// A key over the repo path and the sources it lists.
+priv fn sources_key(repo: str, entries: Vec<Entry>) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(entries.len() * 8u64 + 64u64)
+    buf.push_str("bmoi-catalog-v1\n")
+    buf.push_str(repo)
+    buf.push_str("\n")
+    for e in entries {
+        buf.push_str(e.source)
+        buf.push_str("\n")
+    }
+    std.enc.hex_str(std.crypto.sha256(buf.view_of()))
+}
+
 priv fn refresh(home: str, state_dir: str, run_dir: str, o: Options, started: i64) -> Summary
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } fails { Fault } {
-    let s = Summary { imported: [], merged: [], updated: [], kept: [], failed: [], checked: 0, ns: 0, dry_run: o.dry_run }
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { Fault } {
+    let s = Summary { imported: [], updated: [], kept: [], failed: [], checked: 0, ns: 0, dry_run: o.dry_run }
     let pl = Place { home: home.clone(), repo: "", run_dir: run_dir.clone(), state_path: "$state_dir/state.json", dry_run: o.dry_run }
     let prior = old_state(pl)?
-    let ck = config_key(home)?
     let fresh = prior is .None
     let old = prior.unwrap_or(State { version: STATE_VERSION, saved_at: 0, source_dir: "", config_key: "", tree_key: "", entries: [], records: [] })
-    let same_config = !fresh && old.config_key == ck && !old.source_dir.is_empty()
-    pl.repo = if same_config { old.source_dir.clone() } else { source_dir(home)? }
+    pl.repo = repo_of(o.repo.clone(), home)?
     if within(run_dir, pl.repo) { fail Fault { path: run_dir.clone(), what: "backups must be outside the repo; choose another XDG_STATE_HOME" } }
-    let sources = list_sources(pl.repo)?
-    let tk = tree_key(pl.repo, sources)?
-    let cached = same_config && old.tree_key == tk
-    let entries = if cached { old.entries.clone() } else { catalog_of(pl, sources)? }
-    if !cached { tk = tree_key(pl.repo, list_sources(pl.repo)?)? }
-    let seeds: Map<str, str> = if fresh { seed(home)? } else { Map.new() }
+    let list_path = std.path.join(pl.repo, "sync-paths")
+    let text: str = try { std.sys.Fs.read_text(list_path)? } catch {
+        std.sys.IoError { .. } => fail Fault { path: list_path.clone(), what: "cannot read the sync list" },
+        std.Malformed { .. } => fail Fault { path: list_path.clone(), what: "the sync list is not UTF-8 text" },
+    }
+    let entries: Vec<Entry> = parse_catalog(text.clone(), pl.repo)?
+    let ck = catalog_key(text)
+    let tk = sources_key(pl.repo.clone(), entries.clone())
+    // Records only describe this repo. A different path, a missing file or a bad file is no
+    // baseline at all: differing live files are reported and nothing is written.
     let records: Map<str, Record> = Map.new()
-    for rec in old.records { records.insert(rec.target.clone(), rec.clone()) }
+    if !fresh && old.source_dir == pl.repo {
+        for rec in old.records { records.insert(rec.target.clone(), rec.clone()) }
+    }
 
     let paths: Vec<str> = []
     for p in o.paths {
@@ -215,37 +197,22 @@ priv fn refresh(home: str, state_dir: str, run_dir: str, o: Options, started: i6
             full = std.path.normalize(std.path.join(pl.repo, p))
             hit = any_selected(entries, home, pl.repo, full)
         }
-        if !hit { s.failed.push(Fault { path: p.clone(), what: "not managed by chezmoi" }) }
+        if !hit { s.failed.push(Fault { path: p.clone(), what: "not in the sync list" }) }
         paths.push(full)
     }
-    let r = Rendered { bytes: Map.new() }
-    let unknown: Vec<str> = []
-    for e in entries {
-        if !(e.kind is .Template) || !selected(e, home, pl.repo, paths) { continue }
-        let known = if records.lookup(e.target) is .Some(w) { same_config && !w.rendered.is_empty() } else { false }
-        if !known { unknown.push(e.target.clone()) }
-    }
-    // Together, because one call each is slow. If one fails, each is tried alone and reported below.
-    let batch: Vec<Vec<u8>> = try { render(home, unknown)? } catch { Fault { .. } => [] }
-    for i in 0..batch.len() { r.bytes.insert(unknown[i].clone(), batch[i].clone()) }
     let next: Vec<Record> = []
     for e in entries {
         let was = records.lookup(e.target)
         if !selected(e, home, pl.repo, paths) {
             if was is .Some(w) { next.push(w) }
-            else if seeds.lookup("$home/${e.target}") is .Some(h) {
-                next.push(Record { target: e.target.clone(), last: h, live: no_stamp(), source: no_stamp(), rendered: "" })
-            }
             continue
         }
         s.checked += 1
-        let before = was.unwrap_or(Record { target: e.target.clone(), last: seeds.lookup("$home/${e.target}") ?? "", live: no_stamp(), source: no_stamp(), rendered: "" })
-        // A config change can change every rendered template.
-        if !same_config { before.rendered = "" }
+        let before = was.unwrap_or(Record { target: e.target.clone(), last: "", live: no_stamp(), source: no_stamp() })
         try {
             // One more look at a file that changed underneath us, then it is left for the next run.
-            let done = settle(pl, e, before, old.saved_at, mut r, mut s)?
-            if done is .None { done = settle(pl, e, before, 0, mut r, mut s)? }
+            let done = settle(pl, e, before, old.saved_at, mut s)?
+            if done is .None { done = settle(pl, e, before, 0, mut s)? }
             if done is .Some(rec) { next.push(rec) }
             else {
                 s.kept.push(Fault { path: e.target.clone(), what: why_kept(.Same, e, pl.repo) })

@@ -1,270 +1,372 @@
-/// Tests for `catalog`: chezmoi's JSON, source directory, rendered bytes and the config key.
+/// Tests for `catalog`: the `sync-paths` exact allowlist, its rejections, absent entries,
+/// and the repo setting from `--repo` or the bmoi config file.
 namespace bmoi
 
-priv fn text_of(bytes: [u8]) -> str {
-    std.text.from_utf8_slice(bytes) ?? "<not utf8>"
+priv const HEADER: str = "{\"default\": \"deny\", \"format\": \"exact-allowlist\", \"exclude_preserved_targets\": 417}\n"
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match std.path.parent_view(path) {
+        .Some(value) => std.sys.Fs.make_dir_all(value.to_owned())?,
+        .None => (),
+    };
+    std.sys.write_text(path, text)?
 }
 
-test "parse_managed maps a chezmoi target to its repo source" {
-    let json: str = "{\".a\": {\"absolute\": \"/home/u/.a\", \"sourceAbsolute\": \"/repo/dot_a\", \"sourceRelative\": \"dot_a\"}}"
-    let entries: Vec<Entry> = parse_managed(json, "/repo")?
-    assert entries.len() == 1u64
-    assert entries[0].target == ".a"
-    assert entries[0].source == "dot_a"
-    assert entries[0].kind is .File
-    assert !entries[0].exec
+priv fn json_line(rel: str) -> str {
+    let out: str = "\""
+    out.push(rel)
+    out.push("\"")
+    out
 }
 
-test "parse_managed keeps chezmoi's order and ignores fields it does not use" {
-    let json: str = "{\".b\": {\"absolute\": \"/h/.b\", \"sourceAbsolute\": \"/repo/dot_b\", \"sourceRelative\": \"dot_b\", \"extra\": [1, 2]}, \".a\": {\"sourceRelative\": \"dot_a\"}}"
-    let entries: Vec<Entry> = parse_managed(json, "/repo")?
-    assert entries.len() == 2u64
-    assert entries[0].target == ".b" && entries[0].source == "dot_b"
-    assert entries[1].target == ".a" && entries[1].source == "dot_a"
-}
-
-test "parse_managed treats an empty managed list as no files" {
-    assert parse_managed("{}", "/repo")?.is_empty()
-    assert parse_managed("  \n ", "/repo")?.is_empty()
-}
-
-test "parse_managed refuses a document that is not an object" {
-    let got: Option<Fault> = try {
-        let _ = parse_managed("[]", "/repo")?
+/// The fault from a failed parse, or a placeholder that fails the assert.
+priv fn failed(text: str, repo: str) -> Option<Fault> needs { std.sys.Fs } fails { Fault } {
+    try {
+        let _ = parse_catalog(text, repo)?
         Option.None
     } catch {
         Fault { path, what } => Option.Some(Fault { path: path, what: what }),
     }
-    let .Some(fault) = got else { assert false }
-    assert fault.path == "/repo"
-    assert fault.what == "managed json is not an object"
-    assert !fault.what.contains("[")
 }
 
-test "parse_managed refuses broken json without quoting it" {
-    let broken: str = "{\".a\": {"
-    let got: Option<Fault> = try {
-        let _ = parse_managed(broken, "/repo")?
-        Option.None
-    } catch {
-        Fault { path, what } => Option.Some(Fault { path: path, what: what }),
-    }
-    let .Some(fault) = got else { assert false }
-    assert fault.path == "/repo"
-    assert fault.what == "managed json is invalid"
-    assert !fault.what.contains("{")
+priv fn sync_path(repo: str) -> str {
+    std.path.join(repo, "sync-paths")
 }
 
-test "parse_managed refuses an entry with no source" {
-    let got: Option<Fault> = try {
-        let _ = parse_managed("{\"x\": {\"absolute\": \"/h/x\"}}", "/repo")?
-        Option.None
-    } catch {
-        Fault { path, what } => Option.Some(Fault { path: path, what: what }),
-    }
-    let .Some(fault) = got else { assert false }
-    assert fault.path == "x"
-    assert fault.what == "entry has no source"
-}
-
-test "parse_managed refuses a source outside the repo" {
-    let json: str = "{\"x\": {\"sourceAbsolute\": \"/repo-old/dot_x\", \"sourceRelative\": \"dot_x\"}}"
-    let got: Option<Fault> = try {
-        let _ = parse_managed(json, "/repo")?
-        Option.None
-    } catch {
-        Fault { path, what } => Option.Some(Fault { path: path, what: what }),
-    }
-    let .Some(fault) = got else { assert false }
-    assert fault.path == "x"
-    assert fault.what == "source is outside the repo"
-}
-
-test "config_key is stable while a chezmoi config is missing" {
+test "the first line allows a JSON object with extra fields and blank lines" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cfg")?
-        let home: str = std.r#test.TempDir.path(dir)
-        let same: bool = try {
-            provide { std.sys.Env.Test } {
-                let first: str = config_key(home)?
-                first.len() > 0u64 && config_key(home)? == first
-            }
-        } catch {
-            Fault { .. } => false,
-        }
-        assert same
-        std.r#test.TempDir.close(move dir)?
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("catalog")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let repo: str = std.r#test.TempDir.join(d, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        put(std.path.join(repo, "dot_x"), "x")?
+        let text: str = HEADER
+        text.push("\n")
+        text.push("  \n")
+        text.push("\"dot_x\"\n")
+        let got: Vec<Entry> = parse_catalog(text, repo)?
+        assert got.len() == 1u64
+        assert got[0].source == "dot_x"
     }
 }
 
-test "config_key follows the chezmoi config contents" {
+test "a header with no path lines is refused" {
+    provide { std.sys.SystemFs } {
+        let f: Option<Fault> = failed(HEADER, "/repo")?
+        let .Some(fault) = f else { assert false }
+        assert fault.path == sync_path("/repo")
+        assert fault.what.contains("line 1")
+        assert fault.what.contains("no path lines")
+    }
+}
+
+test "the first line must carry default deny" {
+    provide { std.sys.SystemFs } {
+        for header in [
+            "{\"format\": \"exact-allowlist\"}",
+            "{\"default\": \"allow\", \"format\": \"exact-allowlist\"}",
+            "{\"default\": \"\", \"format\": \"exact-allowlist\"}",
+        ] {
+            let f: Option<Fault> = failed(header, "/repo")?
+            let .Some(fault) = f else { assert false }
+            assert fault.path == sync_path("/repo")
+            assert fault.what.contains("line 1")
+            assert fault.what.contains("default")
+        }
+    }
+}
+
+test "the first line must carry format exact-allowlist" {
+    provide { std.sys.SystemFs } {
+        for header in [
+            "{\"default\": \"deny\"}",
+            "{\"default\": \"deny\", \"format\": \"glob\"}",
+            "{\"default\": \"deny\", \"format\": \"exact-\"}",
+        ] {
+            let f: Option<Fault> = failed(header, "/repo")?
+            let .Some(fault) = f else { assert false }
+            assert fault.path == sync_path("/repo")
+            assert fault.what.contains("line 1")
+            assert fault.what.contains("format")
+        }
+    }
+}
+
+test "the first line must be a JSON object and valid JSON" {
+    provide { std.sys.SystemFs } {
+        for header in ["[]", "\"deny\"", "{\"default\": \"deny\",", "{\"default\": \"deny\", \"format\": \"exact-allowlist\""] {
+            let f: Option<Fault> = failed(header, "/repo")?
+            let .Some(fault) = f else { assert false }
+            assert fault.path == sync_path("/repo")
+            assert fault.what.contains("line 1")
+            assert !fault.what.contains("{")
+        }
+    }
+}
+
+test "an empty sync list is an error that names sync-paths" {
+    provide { std.sys.SystemFs } {
+        let f: Option<Fault> = failed("", "/repo")?
+        let .Some(fault) = f else { assert false }
+        assert fault.path == sync_path("/repo")
+        assert fault.what.contains("line 1")
+    }
+}
+
+test "an entry must be a JSON string" {
+    provide { std.sys.SystemFs } {
+        let text: str = HEADER
+        text.push("dot_x\n")
+        let f: Option<Fault> = failed(text, "/repo")?
+        let .Some(fault) = f else { assert false }
+        assert fault.path == sync_path("/repo")
+        assert fault.what.contains("line 2")
+        assert !fault.what.contains("dot_x")
+    }
+}
+
+test "paths decode JSON escapes, including an embedded newline" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cfg")?
-        let home: str = std.r#test.TempDir.path(dir)
-        let followed: bool = try {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("catalog")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let repo: str = std.r#test.TempDir.join(d, "repo")?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "dot_config"))?
+        put(std.path.join(std.path.join(repo, "dot_config"), "dot_weird\nname"), "x")?
+        let text: str = std.text.concat(HEADER, "\"dot_config/dot_weird\\nname\"\n")
+        let got: Vec<Entry> = parse_catalog(text, repo)?
+        assert got.len() == 1u64
+        assert got[0].source == "dot_config/dot_weird\nname"
+        assert got[0].target == ".config/.weird\nname"
+        assert got[0].kind is .File
+    }
+}
+
+test "an absolute path is rejected" {
+    provide { std.sys.SystemFs } {
+        let f: Option<Fault> = failed(std.text.concat(HEADER, "\"/etc/passwd\"\n"), "/repo")?
+        let .Some(fault) = f else { assert false }
+        assert fault.what.contains("absolute")
+    }
+}
+
+test "traversal and dot components are rejected" {
+    provide { std.sys.SystemFs } {
+        for rel in ["../outside", "dot_config/../../x", "a/./b", "dot_config/.."] {
+            let f: Option<Fault> = failed(std.text.concat(HEADER, std.text.concat(json_line(rel), "\n")), "/repo")?
+            let .Some(fault) = f else { assert false }
+            assert fault.what.contains("dot path component")
+        }
+    }
+}
+
+test "empty path components are rejected" {
+    provide { std.sys.SystemFs } {
+        for rel in ["", "dot_config//x", "dot_dir/", "/dot_x"] {
+            let text: str = std.text.concat(HEADER, std.text.concat(json_line(rel), "\n"))
+            let f: Option<Fault> = failed(text, "/repo")?
+            let .Some(fault) = f else { assert false }
+            assert fault.what.contains("empty path component") || fault.what.contains("absolute")
+        }
+    }
+}
+
+test "a name that collapses to an empty or dot target is rejected" {
+    provide { std.sys.SystemFs } {
+        for rel in ["dot_", "private_", "dot_..", "dot_config/dot_"] {
+            let text: str = std.text.concat(HEADER, std.text.concat(json_line(rel), "\n"))
+            let f: Option<Fault> = failed(text, "/repo")?
+            let .Some(fault) = f else { assert false }
+            assert fault.what.contains("target")
+        }
+    }
+}
+
+test "a duplicate target is rejected, naming both sources" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("catalog")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let repo: str = std.r#test.TempDir.join(d, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        put(std.path.join(repo, "dot_dup"), "a")?
+        put(std.path.join(repo, "private_dot_dup"), "b")?
+        let text: str = HEADER
+        text.push(json_line("dot_dup"))
+        text.push("\n")
+        text.push(json_line("private_dot_dup"))
+        text.push("\n")
+        let f: Option<Fault> = failed(text, repo)?
+        let .Some(fault) = f else { assert false }
+        assert fault.path == std.path.join(repo, "private_dot_dup")
+        assert fault.what.contains("duplicates")
+        assert fault.what.contains("dot_dup")
+    }
+}
+
+test "a template suffix is rejected, naming the file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("catalog")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let repo: str = std.r#test.TempDir.join(d, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        put(std.path.join(repo, "dot_x.tmpl"), "x")?
+        let f: Option<Fault> = failed(std.text.concat(HEADER, "\"dot_x.tmpl\"\n"), repo)?
+        let .Some(fault) = f else { assert false }
+        assert fault.path == std.path.join(repo, "dot_x.tmpl")
+        assert fault.what.contains("template")
+    }
+}
+
+test "an unsupported attribute is rejected, naming the file" {
+    provide { std.sys.SystemFs } {
+        for rel in ["encrypted_dot_creds.age", "readonly_dot_x", "external_dot_x", "dot_x.literal", "run_dot_x"] {
+            let text: str = std.text.concat(HEADER, std.text.concat(json_line(rel), "\n"))
+            let f: Option<Fault> = failed(text, "/repo")?
+            let .Some(fault) = f else { assert false }
+            assert fault.what.contains("unsupported")
+        }
+    }
+}
+
+test "a symlinked parent folder is rejected" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("catalog")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let repo: str = std.r#test.TempDir.join(d, "repo")?
+        let outside: str = std.r#test.TempDir.join(d, "outside")?
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.make_dir_all(outside)?
+        put(std.path.join(outside, "x"), "x")?
+        std.sys.Fs.symlink(outside, std.path.join(repo, "dot_link"))?
+        let f: Option<Fault> = failed(std.text.concat(HEADER, "\"dot_link/x\"\n"), repo)?
+        let .Some(fault) = f else { assert false }
+        assert fault.what.contains("symlink")
+    }
+}
+
+test "absent entries and absent parents are skipped, and nothing is deleted" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("catalog")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let repo: str = std.r#test.TempDir.join(d, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        put(std.path.join(repo, "dot_ok"), "ok")?
+        let text: str = HEADER
+        text.push(json_line("dot_missing"))
+        text.push("\n")
+        text.push(json_line("gone/dot_x"))
+        text.push("\n")
+        text.push(json_line("dot_ok"))
+        text.push("\n")
+        let got: Vec<Entry> = parse_catalog(text, repo)?
+        assert got.len() == 1u64
+        assert got[0].source == "dot_ok"
+        assert std.sys.Fs.read_text(std.path.join(repo, "dot_ok"))? == "ok"
+        assert !std.sys.Fs.exists(std.path.join(repo, "dot_missing"))?
+    }
+}
+
+test "a listed folder is rejected as not a file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("catalog")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let repo: str = std.r#test.TempDir.join(d, "repo")?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "dot_folder"))?
+        let f: Option<Fault> = failed(std.text.concat(HEADER, "\"dot_folder\"\n"), repo)?
+        let .Some(fault) = f else { assert false }
+        assert fault.what.contains("not a file")
+    }
+}
+
+test "entries carry the attributes from their leaf name, in order" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("catalog")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let repo: str = std.r#test.TempDir.join(d, "repo")?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "private_dot_config"))?
+        put(std.path.join(std.path.join(repo, "private_dot_config"), "executable_private_dot_x"), "x")?
+        put(std.path.join(repo, "symlink_dot_link"), "target\n")?
+        let text: str = HEADER
+        text.push(json_line("private_dot_config/executable_private_dot_x"))
+        text.push("\n")
+        text.push(json_line("symlink_dot_link"))
+        text.push("\n")
+        let got: Vec<Entry> = parse_catalog(text, repo)?
+        assert got.len() == 2u64
+        assert got[0].target == ".config/.x"
+        assert got[0].exec && got[0].owner_only && got[0].kind is .File
+        assert got[0].source == "private_dot_config/executable_private_dot_x"
+        assert got[1].target == ".link" && got[1].kind is .Link
+    }
+}
+
+test "config text yields the repo setting from one quoted or bare line" {
+    assert parse_config("repo = \"/one\"\n") is .Some("/one")
+    assert parse_config("repo = '/one'\n") is .Some("/one")
+    assert parse_config("  repo=\"/one\"  # mine\n") is .Some("/one")
+    assert parse_config("# repo = /no\nrepo = /two\n") is .Some("/two")
+    assert parse_config("other = \"x\"\n") is .None
+    assert parse_config("") is .None
+}
+
+test "config_repo reads XDG_CONFIG_HOME and falls back to the home config folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("catalog-cfg")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home: str = std.r#test.TempDir.join(d, "home")?
+        let xdg: str = std.r#test.TempDir.join(d, "xdg")?
+        std.sys.Fs.make_dir_all(home)?
+        put(std.path.join(std.path.join(xdg, "bmoi"), "config.toml"), "repo = \"/xdg-repo\"\n")?
+        let read: Option<str> = try {
             provide { std.sys.Env.Test } {
-                let before: str = config_key(home)?
-                let conf: str = std.path.join(home, ".config/chezmoi")
-                std.sys.Fs.make_dir_all(conf)?
-                let file: str = std.path.join(conf, "chezmoi.toml")
-                std.sys.Fs.write_atomic(file, "sourceDir = \"/one\"")?
-                let one: str = config_key(home)?
-                std.sys.Fs.write_atomic(file, "sourceDir = \"/two\"")?
-                let two: str = config_key(home)?
-                std.sys.Fs.write_atomic(file, "sourceDir = \"/one\"")?
-                let again: str = config_key(home)?
-                before != one && one != two && two != again && again == one
+                std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg)
+                config_repo(home)?
             }
-        } catch {
-            std.sys.IoError { .. } => false,
-            Fault { .. } => false,
+        } catch { Fault { .. } => Option.None }
+        let xdg_repo: str = match read {
+            .Some(value) => value,
+            .None => "<missing>",
         }
-        assert followed
-        std.r#test.TempDir.close(move dir)?
-    }
-}
-
-/// A deterministic chezmoi: it answers only the exact calls `catalog` makes, so a wrong
-/// program, argument or working directory comes back as exit 64 instead of passing.
-priv layer FakeChezmoi(move home: str, move repo: str, move fail_all: bool): std.sys.Process {
-    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
-        let bad: std.sys.Output = std.sys.Output {
-            status: std.sys.Exit.Code { code: 64u8 },
-            stdout: "",
-            stderr: "SECRET STDERR",
-        }
-        if cmd.program != "chezmoi" || cmd.cwd != home { return bad }
-        if fail_all {
-            return std.sys.Output {
-                status: std.sys.Exit.Code { code: 2u8 },
-                stdout: "SECRET STDOUT",
-                stderr: "SECRET STDERR",
+        assert xdg_repo == "/xdg-repo"
+        let fallback: Option<str> = try {
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+                put(std.path.join(std.path.join(std.path.join(home, ".config"), "bmoi"), "config.toml"), "repo = \"/home-repo\"\n")?
+                config_repo(home)?
             }
-        }
-        let verb: str = if cmd.args.len() > 0u64 { cmd.args[0].clone() } else { "" }
-        if verb == "source-path" {
-            if cmd.args.len() != 1u64 { return bad }
-            let answer: str = repo.clone()
-            answer.push("\n")
-            return std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: answer, stderr: "" }
-        }
-        if verb == "managed" {
-            let exact: bool = cmd.args.len() == 7u64
-                && cmd.args[1] == "--include"
-                && cmd.args[2] == "files,symlinks"
-                && cmd.args[3] == "--path-style"
-                && cmd.args[4] == "all"
-                && cmd.args[5] == "--format"
-                && cmd.args[6] == "json"
-            if !exact { return bad }
-            let json: str = "{\".a\": {\"absolute\": \""
-            json.push(home)
-            json.push("/.a\", \"sourceAbsolute\": \"")
-            json.push(repo)
-            json.push("/dot_a\", \"sourceRelative\": \"dot_a\"}, \".b\": {\"absolute\": \"")
-            json.push(home)
-            json.push("/.b\", \"sourceAbsolute\": \"")
-            json.push(repo)
-            json.push("/dot_b\", \"sourceRelative\": \"dot_b\"}}")
-            return std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: json, stderr: "" }
-        }
-        if verb == "cat" {
-            if cmd.args.len() != 2u64 { return bad }
-            let answer: str = "R:"
-            answer.push(cmd.args[1].clone())
-            answer.push("\n")
-            return std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: answer, stderr: "" }
-        }
-        bad
-    }
-
-    fn self_path() -> str fails { std.sys.IoError } {
-        fail std.sys.io(std.sys.IoKind.NotFound, "")
-    }
-
-    fn pid() -> u32 {
-        1u32
-    }
-
-    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
-        let _ = pid
-        let _ = sig
-        fail std.os.Errno { code: std.os.ESRCH }
-    }
-
-    fn ignore_sigpipe() {
-        ()
-    }
-
-    fn exit(code: u8) {
-        let _ = code
-        ()
+        } catch { Fault { .. } => Option.None, std.sys.IoError { .. } => Option.None }
+        assert (fallback ?? "") == "/home-repo"
     }
 }
 
-test "chezmoi calls find the repo, list managed files and render each target" {
-    provide { FakeChezmoi("/home/test", "/repo", false) } {
-        assert source_dir("/home/test")? == "/repo"
-        let entries: Vec<Entry> = managed("/home/test", "/repo")?
-        assert entries.len() == 2u64
-        assert entries[0].target == ".a" && entries[0].source == "dot_a"
-        assert entries[1].target == ".b" && entries[1].source == "dot_b"
-        let no_targets: Vec<str> = Vec.new()
-        assert render("/home/test", no_targets)?.is_empty()
-        let targets: Vec<str> = Vec.new()
-        targets.push(".a")
-        targets.push(".b")
-        let rendered: Vec<Vec<u8>> = render("/home/test", targets)?
-        assert rendered.len() == 2u64
-        assert text_of(rendered[0]) == "R:.a\n"
-        assert text_of(rendered[1]) == "R:.b\n"
+test "repo_of prefers --repo, then the config file, and names both when neither is set" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("catalog-repo")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home: str = std.r#test.TempDir.join(d, "home")?
+        let xdg: str = std.r#test.TempDir.join(d, "xdg")?
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(xdg)?
+        let worked: Option<Fault> = try {
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg)
+                let from_arg: str = repo_of("/by-flag", home)?
+                assert from_arg == "/by-flag"
+                put(std.path.join(std.path.join(xdg, "bmoi"), "config.toml"), "repo = \"/by-config\"\n")?
+                let from_config: str = repo_of("", home)?
+                assert from_config == "/by-config"
+                Option.None
+            }
+        } catch { Fault { path, what } => Option.Some(Fault { path: path, what: what }), std.sys.IoError { .. } => Option.None }
+        let .None = worked else { assert false }
+        let missing: Option<Fault> = try {
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("XDG_CONFIG_HOME", std.r#test.TempDir.join(d, "empty")?)
+                let _ = repo_of("", home)?
+                Option.None
+            }
+        } catch { Fault { path, what } => Option.Some(Fault { path: path, what: what }), std.sys.IoError { .. } => Option.None }
+        let .Some(fault) = missing else { assert false }
+        assert fault.path == "repo"
+        assert fault.what.contains("--repo")
     }
-}
-
-test "chezmoi failures become exit codes, never its error text" {
-    let home: str = "/home/test"
-    provide { FakeChezmoi(home.clone(), "/repo", true) } {
-        let dir: Option<Fault> = try {
-            let _ = source_dir(home)?
-            Option.None
-        } catch {
-            Fault { path, what } => Option.Some(Fault { path: path, what: what }),
-        }
-        let .Some(dir_fault) = dir else { assert false }
-        assert dir_fault.path == "chezmoi"
-        assert dir_fault.what.contains("code(2)")
-        assert !dir_fault.what.contains("SECRET")
-
-        let listed: Option<Fault> = try {
-            let _ = managed(home, "/repo")?
-            Option.None
-        } catch {
-            Fault { path, what } => Option.Some(Fault { path: path, what: what }),
-        }
-        let .Some(list_fault) = listed else { assert false }
-        assert list_fault.path == "chezmoi"
-        assert list_fault.what.contains("code(2)")
-        assert !list_fault.what.contains("SECRET")
-
-        let targets: Vec<str> = Vec.new()
-        targets.push(".a")
-        let rendered: Option<Fault> = try {
-            let _ = render(home, targets)?
-            Option.None
-        } catch {
-            Fault { path, what } => Option.Some(Fault { path: path, what: what }),
-        }
-        let .Some(render_fault) = rendered else { assert false }
-        assert render_fault.path == ".a"
-        assert render_fault.what.contains("code(2)")
-        assert !render_fault.what.contains("SECRET")
-    }
-}
-
-test "parse_managed reads attributes from the file name, not its folders" {
-    let json = "{\"d/x\":{\"sourceRelative\":\"private_dot_d/executable_private_x\",\"sourceAbsolute\":\"/r/private_dot_d/executable_private_x\"},\"d/y\":{\"sourceRelative\":\"private_dot_d/y.tmpl\",\"sourceAbsolute\":\"/r/private_dot_d/y.tmpl\"}}"
-    let got = parse_managed(json, "/r")?
-    assert got.len() == 2
-    assert got[0].exec && got[0].owner_only && got[0].kind == .File
-    assert !got[1].owner_only && got[1].kind == .Template
 }

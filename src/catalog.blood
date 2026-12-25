@@ -1,179 +1,317 @@
-/// The only calls to chezmoi: where the repo is, what is managed, and rendered templates.
+/// The `sync-paths` exact allowlist, and where the dotfiles folder comes from.
 namespace bmoi
 
-/// Changes when chezmoi's config file changes.
-pub fn config_key(home: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Fault } {
-    let base: str = match std.sys.Env.var("XDG_CONFIG_HOME") {
-        .Some(value) => value,
-        .None => std.path.join(home, ".config"),
-    }
-    let dir: str = std.path.join(base, "chezmoi")
-    let key: str = dir.clone()
-    let names: [str; 4] = ["chezmoi.toml", "chezmoi.yaml", "chezmoi.yml", "chezmoi.json"]
-    for name in names {
-        let path: str = std.path.join(dir, name)
-        key.push("|")
-        key.push(name)
-        key.push("=")
-        let present: bool = try {
-            std.sys.Fs.exists(path)?
-        } catch {
-            std.sys.IoError { .. } => fail Fault { path: path.clone(), what: "cannot inspect chezmoi config" },
-        }
-        if present {
-            let bytes: Vec<u8> = try {
-                std.sys.Fs.read(path)?
-            } catch {
-                std.sys.IoError { .. } => fail Fault { path: path.clone(), what: "cannot read chezmoi config" },
-            }
-            std.enc.push_hex(mut key, std.crypto.sha256(bytes), 32u64)
-        } else {
-            key.push("missing")
-        }
-    }
-    key
+/// The allowlist sits beside the dotfiles it names.
+priv fn catalog_path(repo: str) -> str {
+    std.path.join(repo, "sync-paths")
 }
 
-pub fn source_dir(home: str) -> str needs { std.sys.Process } fails { Fault } {
-    let cmd: std.sys.Command = std.sys.command("chezmoi")
-    std.sys.arg(mut cmd, "source-path")
-    std.sys.in_dir(mut cmd, home)
-    let out: std.sys.Output = try {
-        std.sys.Process.run(cmd)?
+/// `line N: what`, so every sync-list error points at the line it refused.
+priv fn line_note(line: u64, what: str) -> str {
+    let out: str = "line "
+    out.push_u64(line)
+    out.push(": ")
+    out.push(what)
+    out
+}
+
+priv fn bad_list(path: str, line: u64, what: str) -> Fault {
+    Fault { path: path.clone(), what: line_note(line, what) }
+}
+
+/// One entry's error names the source file itself, never its bytes.
+priv fn bad_entry(repo: str, rel: str, line: u64, what: str) -> Fault {
+    let path: str = std.text.concat(std.text.concat(repo.clone(), "/"), rel.clone())
+    Fault { path: path, what: line_note(line, what) }
+}
+
+/// Line 1 is a JSON object that must deny by default and name the exact allowlist format.
+/// Other fields are allowed and ignored.
+priv fn check_header(line: str, path: str) -> () fails { Fault } {
+    // The cursor is lazy about the document's last byte, so decode the whole line first.
+    try {
+        let _: std.json.Value = std.json.decode<std.json.Value>(line)?
     } catch {
-        std.sys.Nonzero { output } => fail Fault { path: "chezmoi", what: note("source-path", output.status) },
-        std.sys.IoError { .. } => fail Fault { path: "chezmoi", what: "chezmoi source-path could not start" },
+        std.json.Bad { .. } => fail bad_list(path, 1u64, "the first line is not valid JSON"),
     }
-    out.stdout.trim()
-}
-
-/// Parses `chezmoi managed --path-style all --format json`. `repo` is the absolute source directory.
-pub fn parse_managed(json: str, repo: str) -> Vec<Entry> fails { Fault } {
-    let out: Vec<Entry> = Vec.new()
-    if json.trim().is_empty() { return out }
-    let cursor: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(json))
+    let cursor: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(line))
     let kind: std.json.Kind = try {
         cursor.kind()?
     } catch {
-        std.json.Bad { .. } => fail Fault { path: repo.clone(), what: "managed json is invalid" },
+        std.json.Bad { .. } => fail bad_list(path, 1u64, "the first line is not valid JSON"),
     }
     if !(kind is .Object) {
-        fail Fault { path: repo.clone(), what: "managed json is not an object" }
+        fail bad_list(path, 1u64, "the first line must be a JSON object")
     }
-    let walked: bool = try {
-        loop {
-            let next: Option<std.json.Field> = cursor.next_field()?
-            if next is .None { break true }
-            if next is .Some(field) {
-                let target: str = field.key_str()?
-                let relative: Option<str> = field.value.opt_str("sourceRelative")?
-                let absolute: Option<str> = field.value.opt_str("sourceAbsolute")?
-                let prefix: str = repo_prefix(repo)
-                if absolute is .Some(path) && !path.starts_with(prefix) {
-                    fail Fault { path: target.clone(), what: "source is outside the repo" }
+    let default: Option<str> = try {
+        cursor.opt_str("default")?
+    } catch {
+        std.json.Bad { .. } => fail bad_list(path, 1u64, "the first line is not valid JSON"),
+    }
+    let base: str = match default {
+        .Some(value) => value,
+        .None => "",
+    }
+    if base != "deny" {
+        fail bad_list(path, 1u64, "the first line must set default to deny")
+    }
+    let format: Option<str> = try {
+        cursor.opt_str("format")?
+    } catch {
+        std.json.Bad { .. } => fail bad_list(path, 1u64, "the first line is not valid JSON"),
+    }
+    let shape: str = match format {
+        .Some(value) => value,
+        .None => "",
+    }
+    if shape != "exact-allowlist" {
+        fail bad_list(path, 1u64, "the first line must set format to exact-allowlist")
+    }
+}
+
+priv fn dot_component(part: str) -> bool {
+    part == "." || part == ".."
+}
+
+/// A target may not collapse to nothing or to a folder of its own.
+priv fn check_target(target: str, rel: str, repo: str, line: u64) -> () fails { Fault } {
+    if target.is_empty() {
+        fail bad_entry(repo, rel, line, "its name gives an empty target")
+    }
+    let parts: Vec<str> = target.split("/")
+    for part in parts {
+        if part.is_empty() || part == "." || part.starts_with("..") {
+            fail bad_entry(repo, rel, line, "its name gives an unsafe target")
+        }
+    }
+}
+
+/// Every node and attribute is checked before any read, so a bad entry never reaches $HOME.
+priv fn check_components(rel: str, repo: str, line: u64) -> () fails { Fault } {
+    if rel.is_empty() {
+        fail bad_entry(repo, rel, line, "an empty path component")
+    }
+    if rel.starts_with("/") {
+        fail bad_entry(repo, rel, line, "an absolute path")
+    }
+    let parts: Vec<str> = rel.split("/")
+    for part in parts {
+        if part.is_empty() {
+            fail bad_entry(repo, rel, line, "an empty path component")
+        }
+        if dot_component(part) {
+            fail bad_entry(repo, rel, line, "a dot path component")
+        }
+        if part.ends_with(".tmpl") {
+            fail bad_entry(repo, rel, line, "a template suffix; bmoi does not render templates")
+        }
+        let (kind, _, _): (Kind, bool, bool) = parse_name(part)
+        if kind is Kind.Unsupported {
+            fail bad_entry(repo, rel, line, "an unsupported attribute")
+        }
+    }
+}
+
+priv fn lstat_at(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Fault } {
+    try {
+        Option.Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound {
+            Option.None
+        } else {
+            fail Fault { path: path.clone(), what: "cannot inspect a source" }
+        },
+    }
+}
+
+/// Whether a listed source is present and safe to read. Absent entries are skipped, so a source
+/// deleted from the repo never becomes an error and never becomes a delete.
+priv fn source_present(repo: str, rel: str, line: u64) -> bool needs { std.sys.Fs } fails { Fault } {
+    let parts: Vec<str> = rel.split("/")
+    let i: u64 = 0u64
+    while i + 1u64 < parts.len() {
+        let dir: str = std.text.join(parts.slice(0u64, i + 1u64), "/")
+        let st: Option<std.sys.Stat> = lstat_at(std.path.join(repo, dir))?
+        let .Some(node) = st else { return false }
+        if node.kind is std.sys.FileKind.Symlink {
+            fail bad_entry(repo, rel, line, "a parent folder is a symlink")
+        }
+        if !(node.kind is std.sys.FileKind.Dir) {
+            return false
+        }
+        i += 1u64
+    }
+    let st: Option<std.sys.Stat> = lstat_at(std.path.join(repo, rel))?
+    let .Some(node) = st else { return false }
+    if node.kind is std.sys.FileKind.Dir || node.kind is std.sys.FileKind.Other {
+        fail bad_entry(repo, rel, line, "the source is not a file")
+    }
+    if node.kind is std.sys.FileKind.Symlink {
+        let (kind, _, _): (Kind, bool, bool) = parse_name(parts[parts.len() - 1u64])
+        if !(kind is Kind.Link) {
+            fail bad_entry(repo, rel, line, "the source is a symlink where no link was named")
+        }
+    }
+    true
+}
+
+/// One checked line: `None` when the source is absent, otherwise its target.
+priv fn check_source(rel: str, repo: str, line: u64) -> Option<str> needs { std.sys.Fs } fails { Fault } {
+    check_components(rel.clone(), repo, line)?
+    let target: str = target_of(rel.clone())
+    check_target(target.clone(), rel.clone(), repo, line)?
+    if !source_present(repo, rel.clone(), line)? { return Option.None }
+    Option.Some(target)
+}
+
+/// The sorted source paths of an exact allowlist, as entries with their target attributes.
+pub fn parse_catalog(text: str, repo: str) -> Vec<Entry> needs { std.sys.Fs } fails { Fault } {
+    let list: str = catalog_path(repo)
+    let lines: Vec<str> = std.text.lines(text)
+    if lines.is_empty() {
+        fail bad_list(list, 1u64, "the first line must be a JSON object that denies by default")
+    }
+    check_header(lines[0].clone(), list)?
+    let out: Vec<Entry> = Vec.new()
+    let targets: Map<str, str> = Map.new()
+    let i: u64 = 1u64
+    let listed: u64 = 0u64
+    while i < lines.len() {
+        let line: str = std.text.trim(lines[i].clone())
+        if !line.is_empty() {
+            listed += 1u64
+            let rel: str = try {
+                std.json.decode<str>(line)?
+            } catch {
+                std.json.Bad { .. } => fail bad_list(list, i + 1u64, "this line is not a JSON string"),
+            }
+            let checked: Option<str> = check_source(rel.clone(), repo, i + 1u64)?
+            if checked is .Some(target) {
+                let first: Option<str> = targets.get_cloned(target.clone())
+                if first is .Some(kept) {
+                    let what: str = "duplicates the target of "
+                    what.push(kept)
+                    fail bad_entry(repo, rel.clone(), i + 1u64, what)
                 }
-                match relative {
-                    .None => fail Fault { path: target.clone(), what: "entry has no source" },
-                    .Some(source) => {
-                        let parts: Vec<str> = source.split("/")
-                        let (kind, exec, owner_only) = parse_name(parts[parts.len() - 1])
-                        out.push(Entry { target: target, source: source, kind: kind, exec: exec, owner_only: owner_only })
-                    },
-                }
+                targets.insert(target.clone(), rel.clone())
+                let parts: Vec<str> = rel.split("/")
+                let (kind, exec, owner_only): (Kind, bool, bool) = parse_name(parts[parts.len() - 1u64].clone())
+                out.push(Entry { target: target, source: rel.clone(), kind: kind, exec: exec, owner_only: owner_only })
             }
         }
-    } catch {
-        std.json.Bad { .. } => fail Fault { path: repo.clone(), what: "managed json is invalid" },
-        Fault { path, what } => fail Fault { path: path, what: what },
+        i += 1u64
     }
-    let _ = walked
+    // A header on its own selects nothing, which is almost always a mistake, not an empty sync.
+    if listed == 0u64 {
+        fail bad_list(list, 1u64, "the sync list has no path lines")
+    }
     out
 }
 
-pub fn managed(home: str, repo: str) -> Vec<Entry> needs { std.sys.Process } fails { Fault } {
-    let cmd: std.sys.Command = std.sys.command("chezmoi")
-    std.sys.arg(mut cmd, "managed")
-    std.sys.arg(mut cmd, "--include")
-    std.sys.arg(mut cmd, "files,symlinks")
-    std.sys.arg(mut cmd, "--path-style")
-    std.sys.arg(mut cmd, "all")
-    std.sys.arg(mut cmd, "--format")
-    std.sys.arg(mut cmd, "json")
-    std.sys.in_dir(mut cmd, home)
-    let out: std.sys.Output = try {
-        std.sys.Process.run(cmd)?
-    } catch {
-        std.sys.Nonzero { output } => fail Fault { path: "chezmoi", what: note("managed", output.status) },
-        std.sys.IoError { .. } => fail Fault { path: "chezmoi", what: "chezmoi managed could not start" },
+/// The `repo = "..."` setting of a small TOML config file, or `None`.
+pub fn parse_config(text: str) -> Option<str> {
+    for raw in std.text.lines(text) {
+        let line: str = std.text.trim(raw)
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let parts: Vec<str> = std.text.split(line, "=")
+        if parts.len() < 2u64 {
+            continue
+        }
+        let key: str = std.text.trim(parts[0].clone())
+        if key != "repo" {
+            continue
+        }
+        let rest: Vec<str> = parts.slice(1u64, parts.len())
+        let value: str = unwrap_value(std.text.trim(std.text.join(rest, "=")))
+        if value.is_empty() {
+            return Option.None
+        }
+        return Option.Some(value)
     }
-    parse_managed(out.stdout, repo)?
+    Option.None
 }
 
-/// Rendered bytes for each target, in order.
-pub fn render(home: str, targets: Vec<str>) -> Vec<Vec<u8>> needs { std.sys.Process } fails { Fault } {
-    let out: Vec<Vec<u8>> = Vec.new()
-    if targets.is_empty() { return out }
-    let cmds: Vec<std.sys.Command> = Vec.with_capacity(targets.len())
-    for target in targets {
-        let cmd: std.sys.Command = std.sys.command("chezmoi")
-        std.sys.arg(mut cmd, "cat")
-        std.sys.arg(mut cmd, target)
-        std.sys.in_dir(mut cmd, home)
-        cmds.push(move cmd)
-    }
-    // The machine window renders eight at once; a test layer that cannot spawn runs them in order.
-    let outputs: Vec<std.sys.Output> = if std.sys.allows_native_spawn() {
-        try {
-            std.sys.run_batch(cmds, 8u64)?
+/// A quoted value ends at its closing quote; a bare one ends at a `#` comment.
+priv fn unwrap_value(v: str) -> str {
+    let value: str = v.clone()
+    if value.len >= 2u64 && (value.starts_with("\"") || value.starts_with("'")) {
+        let quote: str = value[0u64..1u64].clone()
+        let body: str = value[1u64..value.len].clone()
+        let close: Option<u64> = try {
+            Option.Some(std.text.find(body.clone(), quote)?)
         } catch {
-            std.sys.IoError { .. } => fail Fault { path: "chezmoi", what: "chezmoi cat could not start" },
+            NotFound { .. } => Option.None,
+        }
+        match close {
+            .Some(at) => body[0u64..at].clone(),
+            .None => body,
         }
     } else {
-        let sequential: Vec<std.sys.Output> = Vec.with_capacity(cmds.len())
-        for cmd in cmds {
-            let got: std.sys.Output = try {
-                std.sys.Process.run_status(cmd)?
-            } catch {
-                std.sys.IoError { .. } => fail Fault { path: "chezmoi", what: "chezmoi cat could not start" },
-            }
-            sequential.push(got)
+        let cut: Option<u64> = try {
+            Option.Some(std.text.find(value.clone(), "#")?)
+        } catch {
+            NotFound { .. } => Option.None,
         }
-        sequential
+        match cut {
+            .Some(at) => std.text.trim(value[0u64..at].clone()),
+            .None => value,
+        }
     }
-    for i in 0u64..outputs.len() {
-        let status: std.sys.Exit = match outputs.get_view(i) {
-            .Some(view) => view.status,
-            .None => std.sys.Exit.Unknown,
-        }
-        match status {
-            std.sys.Exit.Code { code } => if code != 0u8 {
-                fail Fault { path: targets[i].clone(), what: note("cat", status) }
-            },
-            other => fail Fault { path: targets[i].clone(), what: note("cat", other) },
-        }
-        let body: str = match outputs.get_view(i) {
-            .Some(view) => view.stdout.clone(),
-            .None => "",
-        }
-        out.push(std.bytes.of_str(body))
-    }
-    out
 }
 
-/// "chezmoi VERB exited code(2)": the status only, never the child's own text.
-priv fn note(verb: str, status: std.sys.Exit) -> str {
-    let line: str = "chezmoi "
-    line.push(verb)
-    line.push(" exited ")
-    line.push(std.text.show(status))
-    line
+priv fn config_path(home: str) -> str needs { std.sys.Env } {
+    let base: str = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+    std.path.join(std.path.join(base, "bmoi"), "config.toml")
 }
 
-/// `repo` with a trailing separator, so a sibling like `/repo-old` is not taken for a child.
-priv fn repo_prefix(repo: str) -> str {
-    let prefix: str = repo.clone()
-    if !repo.ends_with("/") {
-        prefix.push("/")
+/// The repo setting from `$XDG_CONFIG_HOME/bmoi/config.toml`, or the home config folder.
+pub fn config_repo(home: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let path: str = config_path(home)
+    let there: bool = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail Fault { path: path.clone(), what: "cannot inspect the bmoi config" },
     }
-    prefix
+    if !there { return Option.None }
+    let text: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail Fault { path: path.clone(), what: "cannot read the bmoi config" },
+        std.Malformed { .. } => fail Fault { path: path.clone(), what: "the bmoi config is not UTF-8 text" },
+    }
+    parse_config(text)
+}
+
+/// `--repo` wins; otherwise the config file answers. Neither set is a clear fault.
+pub fn repo_of(arg: str, home: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let chosen: Option<str> = if !arg.is_empty() {
+        Option.Some(arg.clone())
+    } else {
+        config_repo(home)?
+    }
+    let .Some(given) = chosen else {
+        let where: str = config_path(home)
+        fail Fault { path: "repo", what: "no dotfiles folder; pass --repo DIR or set repo in $where" }
+    }
+    absolute_repo(given, home)?
+}
+
+/// `~` becomes the home folder, and a relative repo is resolved from the working folder.
+priv fn absolute_repo(given: str, home: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let path: str = if given == "~" {
+        home.clone()
+    } else if given.starts_with("~/") {
+        std.path.join(home, given[2u64..given.len].clone())
+    } else {
+        given.clone()
+    }
+    if path.starts_with("/") { return std.path.normalize(path) }
+    let cwd: str = try {
+        std.sys.Fs.resolve(".")?
+    } catch {
+        std.sys.IoError { path, .. } => fail Fault { path: path, what: "cannot resolve the working folder" },
+    }
+    std.path.normalize(std.path.join(cwd, path))
 }
