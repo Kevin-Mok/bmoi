@@ -123,6 +123,13 @@ pub fn sync_locked(home: str, state_dir: str, run_dir: str, o: Options, wall: i6
     }
 }
 
+/// Best effort heartbeat: the clock's nanoseconds, rewritten in place each scan tick.
+pub fn tick_heartbeat(state_dir: str) -> () needs { std.sys.Fs, std.sys.Clock } {
+    let path: str = "$state_dir/watch.heartbeat"
+    let text: str = std.text.show(std.sys.Clock.now())
+    let _ = try std.sys.Fs.write(path, std.bytes.of_str(text))
+}
+
 pub fn watch_loop(home: str, state_dir: str, o: Options) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { Fault, std.sys.IoError } {
     let repo: str = repo_of(o.repo.clone(), home)?
@@ -198,6 +205,7 @@ pub fn watch_loop(home: str, state_dir: str, o: Options) -> u8
                 last = watch_stamps(repo.clone(), home.clone(), entries.clone())?
             }
         }
+        tick_heartbeat(state_dir.clone())
         let pause_wait: u64 = if !(paused is Pause.Run) {
             500_000_000u64
         } else if changed_at >= 0i64 {

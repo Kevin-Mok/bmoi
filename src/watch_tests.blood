@@ -114,3 +114,19 @@ test "only the first failure in a row notifies" {
     assert !should_notify(true)
     assert should_notify(false)
 }
+test "a scan tick rewrites the heartbeat with the clock's nanoseconds" {
+    provide { std.sys.Clock.Test, std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("watch-beat")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let dir: str = std.r#test.TempDir.join(d, "state")?
+        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.nanos(123_456_789u64))
+        tick_heartbeat(dir.clone())
+        let path: str = std.path.join(dir.clone(), "watch.heartbeat")
+        assert std.sys.Fs.read_text(path.clone())? == "123456789"
+        std.sys.Clock.Test.advance(std.time.nanos(987_654_321u64))
+        tick_heartbeat(dir)
+        assert std.sys.Fs.read_text(path)? == "1111111110"
+    }
+}

@@ -31,7 +31,8 @@ and live file every 2 seconds, waits for 300 ms of quiet, then runs the same
 locked sync. It pauses while the repo is not on `main` or while git holds a
 merge, rebase, cherry-pick or index marker; worktrees are not watched. SIGINT
 and SIGTERM stop it cleanly. `sync-paths` is reloaded when it changes, so added
-or removed lines take effect without a restart.
+or removed lines take effect without a restart. The service health check reads
+`~/.local/state/bmoi/watch.heartbeat`, rewritten every scan tick.
 
 A live edit whose bytes look like a GitHub, OpenAI, Slack or AWS key, or a
 private key block, is left in place and reported instead of copied into the
