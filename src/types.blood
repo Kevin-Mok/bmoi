@@ -45,7 +45,7 @@ pub struct State {
 pub struct Fault { pub path: str, pub what: str }
 
 @derive(std.Eq, std.Show)
-pub struct Options { pub dry_run: bool, pub plain: bool, pub help: bool, pub paths: Vec<str>, pub repo: str }
+pub struct Options { pub dry_run: bool, pub plain: bool, pub help: bool, pub paths: Vec<str>, pub repo: str, pub watch: bool }
 
 @derive(std.Eq, std.Show)
 pub struct Summary {

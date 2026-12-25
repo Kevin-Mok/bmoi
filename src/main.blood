@@ -83,6 +83,25 @@ priv fn act(pl: Place, e: Entry, a: Action, want: Snap, seen: Snapped) -> Outcom
     }
 }
 
+/// The token family the live bytes look like, if any, read without printing them.
+priv fn live_token(pl: Place, e: Entry) -> Option<str> needs { std.sys.Fs } fails { Fault } {
+    let live: str = "${pl.home}/${e.target}"
+    if e.kind is .Link {
+        let text: str = try {
+            std.sys.Fs.read_link(live)?
+        } catch {
+            std.sys.IoError { .. } => fail Fault { path: live.clone(), what: "cannot read the live link for the token check" },
+        }
+        return token_kind(std.bytes.of_str(text))
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(live.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail Fault { path: live.clone(), what: "cannot read the live file for the token check" },
+    }
+    token_kind(bytes)
+}
+
 /// Settles one file. Returns its new record, or `None` when it changed underneath us.
 priv fn settle(pl: Place, e: Entry, old: Record, saved_at: i64, mut s: Summary) -> Option<Record>
     needs { std.sys.Fs, std.os.Libc } fails { Fault } {
@@ -122,6 +141,15 @@ priv fn settle_changed(pl: Place, e: Entry, old: Record, src: Snapped, live: Sna
     }
     let rec = Record { target: e.target.clone(), last: last, live: live.stamp.clone(), source: src.stamp.clone() }
     if a is .Same { return .Some(rec) }
+    if a is .Import {
+        match live_token(pl, e)? {
+            .Some(kind) => {
+                s.kept.push(Fault { path: e.target.clone(), what: "looks like $kind; not copied from the live file into the repo" })
+                return .Some(rec)
+            },
+            .None => {},
+        }
+    }
     if a is .KeepType || a is .KeepUnsupported || a is .KeepNoBaseline {
         s.kept.push(Fault { path: e.target.clone(), what: why_kept(a, e, pl.repo) })
         return .Some(rec)
@@ -165,7 +193,7 @@ priv fn sources_key(repo: str, entries: Vec<Entry>) -> str {
     std.enc.hex_str(std.crypto.sha256(buf.view_of()))
 }
 
-priv fn refresh(home: str, state_dir: str, run_dir: str, o: Options, started: i64) -> Summary
+pub fn refresh(home: str, state_dir: str, run_dir: str, o: Options, started: i64) -> Summary
     needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { Fault } {
     let s = Summary { imported: [], updated: [], kept: [], failed: [], checked: 0, ns: 0, dry_run: o.dry_run }
     let pl = Place { home: home.clone(), repo: "", run_dir: run_dir.clone(), state_path: "$state_dir/state.json", dry_run: o.dry_run }
@@ -239,6 +267,9 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc } {
         let t0 = std.sys.Clock.now()
         let wall = std.sys.Clock.wall().ns
         let run_dir = "$state_dir/backups/run.$wall"
+        if o.watch {
+            return watch_loop(home.clone(), state_dir.clone(), o)?
+        }
         let s = if o.dry_run { refresh(home, state_dir, run_dir, o, wall)? } else {
             try {
                 std.sys.Fs.make_dir_all(state_dir)?
@@ -248,7 +279,10 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc } {
         s.ns = std.sys.Clock.now() - t0
         for l in lines(s, o.plain) { let _ = try std.sys.Stdio.write_out("$l\n") }
         exit_code(s)
-    } catch { f => { std.sys.Stdio.eprintln("bmoi: ${f.path}: ${f.what}"); 1 } }
+    } catch {
+        Fault { path, what } => { std.sys.Stdio.eprintln("bmoi: ${path}: ${what}"); 1 },
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("bmoi: ${path}: ${kind}"); 1 },
+    }
 }
 
 pub fn main() -> u8 {

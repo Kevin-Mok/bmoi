@@ -1,0 +1,77 @@
+/// Recognises common credential shapes before a live file is copied into the repo.
+namespace bmoi
+
+priv fn find_at(text: str, needle: str, from: u64) -> Option<u64> {
+    try { Option.Some(std.text.find_from(text, needle, from)?) } catch { NotFound { .. } => Option.None }
+}
+
+priv fn token_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8
+}
+
+priv fn boundary(text: str, at: u64) -> bool {
+    if at == 0u64 { return true }
+    let bytes: [u8] = text
+    let prev: u8 = bytes[at - 1u64]
+    prev == 32u8 || prev == 9u8 || prev == 10u8 || prev == 13u8 || prev == 34u8 || prev == 39u8
+        || prev == 61u8 || prev == 58u8 || prev == 40u8 || prev == 44u8
+}
+
+/// A run of at least `min` token characters starting at `at`.
+priv fn run_len(text: str, at: u64, min: u64) -> bool {
+    let bytes: [u8] = text
+    let i: u64 = at
+    while i < bytes.len && token_byte(bytes[i]) { i += 1u64 }
+    i - at >= min
+}
+
+priv fn token_after(text: str, prefix: str, min: u64) -> bool {
+    let from: u64 = 0u64
+    loop {
+        match find_at(text, prefix.clone(), from) {
+            .Some(at) => {
+                if boundary(text, at) && run_len(text, at + prefix.len, min) { return true }
+                from = at + 1u64
+            },
+            .None => return false,
+        }
+    }
+}
+
+/// A private key block, a GitHub/OpenAI/Slack/AWS key, or `None` for ordinary text.
+pub fn token_kind(bytes: [u8]) -> Option<str> {
+    let text: str = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return Option.None }
+    // Assembled from parts so this detector's own source does not read as a key block.
+    let begin: str = "-----BEGIN "
+    let pem_tail: str = "PRIVATE KEY-----"
+    for marker in [
+        std.text.concat(begin.clone(), pem_tail.clone()),
+        std.text.concat(begin.clone(), std.text.concat("RSA ", pem_tail.clone())),
+        std.text.concat(begin.clone(), std.text.concat("OPENSSH ", pem_tail.clone())),
+        std.text.concat(begin.clone(), std.text.concat("EC ", pem_tail.clone())),
+        std.text.concat(begin.clone(), std.text.concat("DSA ", pem_tail.clone())),
+    ] {
+        if find_at(text.clone(), marker.clone(), 0u64) is .Some(_) {
+            return Option.Some("a private key block")
+        }
+    }
+    for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"] {
+        if token_after(text.clone(), prefix.clone(), 20u64) {
+            return Option.Some("a GitHub token")
+        }
+    }
+    if token_after(text.clone(), "sk-proj-".clone(), 20u64) || token_after(text.clone(), "sk-".clone(), 16u64) {
+        return Option.Some("an OpenAI key")
+    }
+    for prefix in ["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-"] {
+        if token_after(text.clone(), prefix.clone(), 8u64) {
+            return Option.Some("a Slack token")
+        }
+    }
+    for prefix in ["AKIA", "ASIA"] {
+        if token_after(text.clone(), prefix.clone(), 16u64) {
+            return Option.Some("an AWS access key")
+        }
+    }
+    Option.None
+}

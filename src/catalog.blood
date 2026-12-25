@@ -164,6 +164,18 @@ priv fn check_source(rel: str, repo: str, line: u64) -> Option<str> needs { std.
     Option.Some(target)
 }
 
+/// Read and parse `<repo>/sync-paths`; the only catalog a run may use.
+pub fn load_catalog(repo: str) -> Vec<Entry> needs { std.sys.Fs } fails { Fault } {
+    let list: str = catalog_path(repo)
+    let text: str = try {
+        std.sys.Fs.read_text(list)?
+    } catch {
+        std.sys.IoError { .. } => fail Fault { path: list.clone(), what: "cannot read the sync list" },
+        std.Malformed { .. } => fail Fault { path: list.clone(), what: "the sync list is not UTF-8 text" },
+    }
+    parse_catalog(text, repo)?
+}
+
 /// The sorted source paths of an exact allowlist, as entries with their target attributes.
 pub fn parse_catalog(text: str, repo: str) -> Vec<Entry> needs { std.sys.Fs } fails { Fault } {
     let list: str = catalog_path(repo)

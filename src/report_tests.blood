@@ -183,7 +183,7 @@ test "an unknown flag is a usage fault that names the flag and never quotes itse
 }
 
 test "parse_args reads every flag, keeps paths in order and honours CLI_PLAIN" {
-    let empty: Options = Options { dry_run: false, plain: false, help: false, paths: [], repo: "" }
+    let empty: Options = Options { dry_run: false, plain: false, help: false, paths: [], repo: "", watch: false }
     let o: Options = parse_args(["--dry-run", "--plain", "-h", "a.conf", ".config"], false) ?? empty
     assert o.dry_run && o.plain && o.help
     assert o.paths.len() == 2u64
@@ -197,7 +197,7 @@ test "parse_args reads every flag, keeps paths in order and honours CLI_PLAIN" {
 }
 
 test "parse_args reads --repo in both spellings and keeps the other paths" {
-    let empty: Options = Options { dry_run: false, plain: false, help: false, paths: [], repo: "" }
+    let empty: Options = Options { dry_run: false, plain: false, help: false, paths: [], repo: "", watch: false }
     let spaced: Options = parse_args(["--repo", "/srv/dots", "a.conf"], false) ?? empty
     assert spaced.repo == "/srv/dots"
     assert spaced.paths.len() == 1u64 && spaced.paths[0] == "a.conf"
@@ -211,8 +211,8 @@ test "parse_args reads --repo in both spellings and keeps the other paths" {
 }
 
 test "help text is the documented usage line" {
-    assert HELP == "usage: bmoi [--repo DIR] [--dry-run] [--plain] [-h|--help] [PATH...]\n"
-    let empty: Options = Options { dry_run: false, plain: false, help: false, paths: [], repo: "" }
+    assert HELP == "usage: bmoi [--repo DIR] [--dry-run] [--plain] [-h|--help] [PATH...]\n  watch  keep syncing whenever a listed repo or live file changes\n"
+    let empty: Options = Options { dry_run: false, plain: false, help: false, paths: [], repo: "", watch: false }
     let o: Options = parse_args(["--help"], false) ?? empty
     assert o.help
     assert !o.plain && !o.dry_run

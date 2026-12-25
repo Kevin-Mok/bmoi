@@ -2,11 +2,11 @@
 namespace bmoi
 
 /// The text `--help` prints.
-pub const HELP: str = "usage: bmoi [--repo DIR] [--dry-run] [--plain] [-h|--help] [PATH...]\n"
+pub const HELP: str = "usage: bmoi [--repo DIR] [--dry-run] [--plain] [-h|--help] [PATH...]\n  watch  keep syncing whenever a listed repo or live file changes\n"
 
 /// An unknown flag fails with `path` set to the flag and `what` set to `unknown option`.
 pub fn parse_args(args: Vec<str>, plain_env: bool) -> Options fails { Fault } {
-    let o: Options = Options { dry_run: false, plain: plain_env, help: false, paths: [], repo: "" }
+    let o: Options = Options { dry_run: false, plain: plain_env, help: false, paths: [], repo: "", watch: false }
     let i: u64 = 0u64
     while i < args.len() {
         let a: str = args[i].clone()
@@ -35,9 +35,17 @@ pub fn parse_args(args: Vec<str>, plain_env: bool) -> Options fails { Fault } {
         } else if a.starts_with("-") {
             fail Fault { path: a.clone(), what: "unknown option" }
         } else {
-            o.paths.push(a.clone())
+            if o.paths.is_empty() && a == "watch" && !o.watch {
+                o.watch = true
+            } else {
+                o.paths.push(a.clone())
+            }
             i += 1u64
         }
+    }
+    if o.watch {
+        if o.dry_run { fail Fault { path: "watch", what: "cannot be used with --dry-run" } }
+        if !o.paths.is_empty() { fail Fault { path: "watch", what: "takes no PATH arguments" } }
     }
     o
 }

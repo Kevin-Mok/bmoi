@@ -8,11 +8,13 @@ Nothing here reads or writes the machine's real home.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -135,6 +137,19 @@ class Sandbox:
     def state_file(self) -> Path:
         return self.state / "bmoi" / "state.json"
 
+    def git_init(self) -> None:
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.repo)],
+                       check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.repo), "config", "user.email", "test@example.invalid"],
+                       check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.repo), "config", "user.name", "bmoi test"],
+                       check=True, capture_output=True)
+
+    def start_watch(self, binary: Path, *args: str) -> subprocess.Popen:
+        return subprocess.Popen([str(binary), *args], cwd=self.home, env=self.env(),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True)
+
 
 @pytest.fixture
 def sandbox(tmp_path: Path) -> Sandbox:
@@ -167,6 +182,35 @@ def tree(path: Path) -> dict[str, tuple]:
 
 def mode_of(path: Path) -> int:
     return stat.S_IMODE(path.lstat().st_mode)
+
+
+def wait_until(predicate, timeout: float = 20.0, interval: float = 0.1) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
+
+
+def stop_watch(proc: subprocess.Popen) -> tuple[str, str]:
+    if proc.poll() is None:
+        proc.terminate()
+    try:
+        return proc.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return proc.communicate()
+
+
+@contextlib.contextmanager
+def watching(sandbox: Sandbox, bmoi: Path):
+    proc = sandbox.start_watch(bmoi, "watch")
+    try:
+        time.sleep(0.5)  # the first scan is the baseline
+        yield proc
+    finally:
+        stop_watch(proc)
 
 
 # The list is the only source of truth: no external process may list the repo.
@@ -762,3 +806,132 @@ def test_catalog_json_escapes_carry_a_newline_in_a_name(sandbox, bmoi):
     expect(sandbox.run(bmoi), 0)
     live = sandbox.live(".config/.weird\nname")
     assert live.is_file() and live.read_text() == "newline\n"
+
+
+# `bmoi watch`: a 2-second scan and a 300 ms quiet window, under the state lock.
+def test_watch_repo_edit_reaches_home(sandbox, bmoi):
+    sandbox.git_init()
+    source = sandbox.source("dot_flow", "one\n")
+    with watching(sandbox, bmoi):
+        time.sleep(0.2)
+        source.write_text("two\n")
+        assert wait_until(lambda: sandbox.live(".flow").is_file()
+                          and sandbox.live(".flow").read_text() == "two\n"), \
+            "a repo edit must reach the live file"
+
+
+def test_watch_live_edit_reaches_repo(sandbox, bmoi):
+    sandbox.git_init()
+    source = sandbox.source("dot_flow", "one\n")
+    expect(sandbox.run(bmoi), 0)
+    with watching(sandbox, bmoi):
+        sandbox.write_live(".flow", "edited\n")
+        assert wait_until(lambda: source.read_text() == "edited\n"), \
+            "a live edit must reach the repo"
+
+
+def test_watch_both_edited_keeps_live_and_backs_up_repo(sandbox, bmoi):
+    sandbox.git_init()
+    source = sandbox.source("dot_both", "base\n")
+    expect(sandbox.run(bmoi), 0)
+    with watching(sandbox, bmoi):
+        source.write_text("repo edit\n")
+        sandbox.write_live(".both", "live edit\n")
+        assert wait_until(lambda: source.read_text() == "live edit\n"), \
+            "the live edit must win"
+        assert any(path.read_bytes() == b"repo edit\n" for path in sandbox.backups()), \
+            "the overwritten repo bytes must be backed up"
+        assert sandbox.live(".both").read_text() == "live edit\n"
+
+
+def test_watch_pauses_off_main_and_changes_nothing_live(sandbox, bmoi):
+    sandbox.git_init()
+    source = sandbox.source("dot_branch", "main\n")
+    sandbox.source("dot_sentinel", "sentinel\n")
+    subprocess.run(["git", "-C", str(sandbox.repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(sandbox.repo), "commit", "-qm", "base"], check=True, capture_output=True)
+    expect(sandbox.run(bmoi), 0)
+    assert sandbox.live(".branch").read_text() == "main\n"
+    with watching(sandbox, bmoi):
+        subprocess.run(["git", "-C", str(sandbox.repo), "checkout", "-q", "-b", "other"],
+                       check=True, capture_output=True)
+        source.write_text("other\n")
+        time.sleep(3.0)
+        assert sandbox.live(".branch").read_text() == "main\n", \
+            "an off-main repo must not reach the live file"
+
+
+def test_watch_ten_quick_saves_end_matching(sandbox, bmoi):
+    sandbox.git_init()
+    source = sandbox.source("dot_quick", "v0\n")
+    with watching(sandbox, bmoi):
+        for i in range(10):
+            source.write_text(f"v{i}\n")
+            time.sleep(0.05)
+        assert wait_until(lambda: sandbox.live(".quick").is_file()
+                          and sandbox.live(".quick").read_text() == "v9\n"), \
+            "the quiet window must settle on the last save"
+
+
+def test_watch_sigterm_exits_zero(sandbox, bmoi):
+    sandbox.git_init()
+    sandbox.source("dot_watch", "x\n")
+    proc = sandbox.start_watch(bmoi, "watch")
+    try:
+        time.sleep(0.6)
+        assert proc.poll() is None, "watch must still be running"
+    finally:
+        out, err = stop_watch(proc)
+    assert proc.returncode == 0, f"SIGTERM must exit 0: {out}\n{err}"
+
+
+def test_watch_usage_errors(sandbox, bmoi):
+    for args, note in ((("watch", "--dry-run"), "--dry-run"),
+                       (("watch", ".x"), "PATH")):
+        proc = sandbox.run(bmoi, *args)
+        expect(proc, 2, note)
+
+
+# A credential shape is never copied from live into the repo.
+def test_token_in_a_live_file_is_kept(sandbox, bmoi):
+    # Assembled from pieces so this test's own source does not read as a credential.
+    token = "gh" + "p_abcdefghijklmnopqrs" + "tuvwxyz0123456789"
+    source = sandbox.source("dot_secretish", "repo version\n")
+    expect(sandbox.run(bmoi), 0)
+    live = sandbox.write_live(".secretish", f"token = {token}\n")
+    proc = sandbox.run(bmoi)
+    expect(proc, 3, "a token-shaped live edit must be refused")
+    assert LEFT_ALONE in proc.stdout and ".secretish" in proc.stdout
+    assert "GitHub token" in proc.stdout
+    assert token not in proc.stdout + proc.stderr
+    assert source.read_text() == "repo version\n"
+    assert live.read_text() == f"token = {token}\n"
+    assert sandbox.backups() == []
+
+
+# sync-paths is reloaded while watching, without a restart.
+def test_watch_reloads_a_new_catalog_entry(sandbox, bmoi):
+    sandbox.git_init()
+    sandbox.source("dot_keep", "keep\n")
+    with watching(sandbox, bmoi):
+        sandbox.source("dot_new", "new\n", listed=False)
+        sandbox.catalog("dot_new")
+        assert wait_until(lambda: sandbox.live(".new").is_file()
+                          and sandbox.live(".new").read_text() == "new\n"), \
+            "a newly listed source must reach the live file without a restart"
+
+
+def test_watch_reloads_a_removed_catalog_entry(sandbox, bmoi):
+    sandbox.git_init()
+    kept = sandbox.source("dot_keep", "keep\n")
+    removed = sandbox.source("dot_gone", "gone\n")
+    expect(sandbox.run(bmoi), 0)
+    with watching(sandbox, bmoi):
+        sandbox.uncatalog("dot_gone")
+        time.sleep(3.0)  # one reload tick plus the quiet window
+        sandbox.write_live(".gone", "edited live\n")
+        time.sleep(4.0)  # two more scans with the entry gone
+        assert kept.read_text() == "keep\n"
+        assert removed.read_text() == "gone\n", \
+            "a removed catalog line must stop watching that live file"
+        assert sandbox.live(".gone").read_text() == "edited live\n"

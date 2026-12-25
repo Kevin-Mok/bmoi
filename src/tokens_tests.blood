@@ -1,0 +1,40 @@
+/// Tests for the token refusal: common key shapes are named, ordinary text is not, and no
+/// reason ever quotes the bytes. Fixtures are assembled at runtime so this test file's own
+/// source never reads as a credential.
+namespace bmoi
+
+priv fn token_join(parts: Vec<str>) -> str {
+    let out: str = ""
+    for part in parts { out.push(part) }
+    out
+}
+
+test "common token shapes are named and nothing else is" {
+    let github: str = token_join(["x gh", "p_abcdefghijklmnopqrst", "uvwxyz0123456789 y"])
+    assert token_kind(std.bytes.of_str(github)) is .Some("a GitHub token")
+    let openai: str = token_join(["OPENAI_API_KEY=s", "k-proj-", "abcdefghijklmnopqrst", "uvwxyz"])
+    assert token_kind(std.bytes.of_str(openai)) is .Some("an OpenAI key")
+    let slack: str = token_join(["xox", "b-1234567890-", "abcdef"])
+    assert token_kind(std.bytes.of_str(slack)) is .Some("a Slack token")
+    let aws: str = token_join(["AKIA", "ABCDEFGHIJKLMNOP"])
+    assert token_kind(std.bytes.of_str(aws)) is .Some("an AWS access key")
+    let openssh: str = token_join([
+        "-----BEGIN OP", "ENSSH ", "PRIVATE KEY-----", "\nabc\n",
+        "-----END OPEN", "SSH ", "PRIVATE KEY-----", "\n",
+    ])
+    assert token_kind(std.bytes.of_str(openssh)) is .Some("a private key block")
+}
+
+test "words that only contain key-like letters are allowed" {
+    assert token_kind(std.bytes.of_str("task-runner sk-learn akia lowercase xox\n")) is .None
+    assert token_kind(std.bytes.of_str("sk-short\nghp_\n")) is .None
+}
+
+test "the reason names the family and never the bytes" {
+    let github: str = token_join(["gh", "p_abcdefghijklmnopqrst", "uvwxyz0123456789"])
+    let got: Option<str> = token_kind(std.bytes.of_str(github))
+    let .Some(reason) = got else { assert false }
+    assert reason == "a GitHub token"
+    assert !reason.contains("ghp_")
+    assert !reason.contains("abcdef")
+}

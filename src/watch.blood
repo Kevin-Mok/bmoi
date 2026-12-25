@@ -1,0 +1,212 @@
+/// `bmoi watch`: a 2-second scan of every listed repo and live path, a 300 ms quiet window,
+/// then one locked sync. Pauses on an off-main branch and on git's own operation markers.
+namespace bmoi
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Pause { Run, OffMain, Operation, Worktree }
+
+pub fn pause_of(repo: str) -> Pause needs { std.sys.Fs } fails { Fault } {
+    let git: str = std.path.join(repo, ".git")
+    let st: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(git.clone())?)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound { Option.None } else {
+            fail Fault { path: git.clone(), what: "cannot inspect the repo's .git" }
+        },
+    }
+    let .Some(node) = st else { return Pause.OffMain }
+    if node.kind is std.sys.FileKind.File { return Pause.Worktree }
+    if !(node.kind is std.sys.FileKind.Dir) { return Pause.OffMain }
+    for marker in ["rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "index.lock"] {
+        let exists: bool = try {
+            std.sys.Fs.exists(std.path.join(git.clone(), marker))?
+        } catch {
+            std.sys.IoError { path, .. } => fail Fault { path: path, what: "cannot inspect a git marker" },
+        }
+        if exists { return Pause.Operation }
+    }
+    let head: str = try {
+        std.sys.Fs.read_text(std.path.join(git.clone(), "HEAD"))?
+    } catch {
+        std.sys.IoError { .. } => return Pause.OffMain,
+        std.Malformed { .. } => return Pause.OffMain,
+    }
+    if head.trim() != "ref: refs/heads/main" { return Pause.OffMain }
+    Pause.Run
+}
+
+pub fn pause_reason(p: Pause) -> str {
+    match p {
+        .OffMain => "the repo is not on main",
+        .Operation => "a git operation marker is present",
+        .Worktree => "the repo is a worktree",
+        .Run => "",
+    }
+}
+
+/// Whether at least 300 ms passed since the last detected change.
+pub fn quiet_enough(last_change_ns: i64, now_ns: i64) -> bool {
+    now_ns - last_change_ns >= 300_000_000i64
+}
+
+pub fn should_notify(previous_failed: bool) -> bool { !previous_failed }
+
+priv fn watch_stamp(path: str) -> Stamp needs { std.sys.Fs } fails { Fault } {
+    let st: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(path.clone())?)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound { Option.None } else {
+            fail Fault { path: path.clone(), what: "cannot inspect a watched path" }
+        },
+    }
+    match st {
+        .Some(node) => Stamp { len: node.len, mtime: node.modified.ns, ctime: node.changed.ns, inode: node.inode, hash: "" },
+        .None => no_stamp(),
+    }
+}
+
+/// Two stamps per entry: the repo source, then the live target. A missing live path is a
+/// distinct stamp (inode zero), so creating it counts as a change.
+pub fn watch_stamps(repo: str, home: str, entries: Vec<Entry>) -> Vec<Stamp> needs { std.sys.Fs } fails { Fault } {
+    let out: Vec<Stamp> = Vec.with_capacity(entries.len() * 2u64)
+    for e in entries {
+        out.push(watch_stamp(std.path.join(repo.clone(), e.source))?)
+        out.push(watch_stamp(std.path.join(home, e.target))?)
+    }
+    // The catalog's own stamp rides in the same comparison, so a reload costs one lstat.
+    out.push(watch_stamp(std.path.join(repo.clone(), "sync-paths"))?)
+    out
+}
+
+/// The catalog stamp is the last element of [[watch_stamps]].
+pub fn catalog_changed(a: Vec<Stamp>, b: Vec<Stamp>) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    let x: Stamp = a[a.len() - 1u64].clone()
+    let y: Stamp = b[b.len() - 1u64].clone()
+    x.len != y.len || x.mtime != y.mtime || x.ctime != y.ctime || x.inode != y.inode
+}
+
+pub fn stamps_differ(a: Vec<Stamp>, b: Vec<Stamp>) -> bool {
+    if a.len() != b.len() { return true }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let x: Stamp = a[i].clone()
+        let y: Stamp = b[i].clone()
+        if x.len != y.len || x.mtime != y.mtime || x.ctime != y.ctime || x.inode != y.inode { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn changed(s: Summary) -> bool { !s.imported.is_empty() || !s.updated.is_empty() }
+
+priv fn notify_failure() needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("notify-send")
+    std.sys.arg(mut cmd, "bmoi watch")
+    std.sys.arg(mut cmd, "sync failed; run bmoi to see why")
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+/// One non-blocking lock attempt; `None` when another run holds the state lock.
+pub fn sync_locked(home: str, state_dir: str, run_dir: str, o: Options, wall: i64) -> Option<Summary>
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { Fault } {
+    let lock: str = "$state_dir/state.lock"
+    try {
+        Option.Some(std.sys.Fs.with_lock(lock.clone(), .ExclusiveNonBlocking, || -> Summary { refresh(home, state_dir, run_dir, o, wall)? })?)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.WouldBlock {
+            Option.None
+        } else {
+            fail Fault { path: lock.clone(), what: "$kind" }
+        },
+        Fault { path, what } => fail Fault { path: path, what: what },
+    }
+}
+
+pub fn watch_loop(home: str, state_dir: str, o: Options) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { Fault, std.sys.IoError } {
+    let repo: str = repo_of(o.repo.clone(), home)?
+    let entries: Vec<Entry> = load_catalog(repo.clone())?
+    let plain_flag: bool = o.plain
+    let watch: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term]
+    let w: std.sys.SignalWatcher = std.sys.Signals.open(watch)?
+    defer { std.sys.Signals.close(move w) ?? () }
+    std.sys.Fs.make_dir_all(state_dir)?
+    let last: Vec<Stamp> = watch_stamps(repo.clone(), home.clone(), entries.clone())?
+    let paused: Pause = Pause.Run
+    let failed: bool = false
+    let stop: bool = false
+    let changed_at: i64 = -1i64
+    while !stop {
+        let now: i64 = std.sys.Clock.now().to_i64()
+        match std.sys.Signals.try_recv(w)? {
+            .Some(_) => stop = true,
+            .None => {},
+        }
+        if stop { break }
+        let p: Pause = pause_of(repo.clone())?
+        if p is Pause.Worktree {
+            std.sys.Stdio.eprintln("bmoi watch: worktrees are not watched: $repo")
+            return 1u8
+        }
+        if !(p is Pause.Run) {
+            if paused is Pause.Run { std.sys.Stdio.eprintln("bmoi watch: paused: ${pause_reason(p)}") }
+            paused = p
+        } else {
+            if !(paused is Pause.Run) { std.sys.Stdio.eprintln("bmoi watch: resumed") }
+            paused = Pause.Run
+        }
+        if paused is Pause.Run {
+            let current: Vec<Stamp> = watch_stamps(repo.clone(), home.clone(), entries.clone())?
+            if stamps_differ(last.clone(), current.clone()) {
+                if catalog_changed(last.clone(), current.clone()) {
+                    // sync-paths was edited: take the new list, then sync its paths without a restart.
+                    entries = load_catalog(repo.clone())?
+                    last = watch_stamps(repo.clone(), home.clone(), entries.clone())?
+                } else {
+                    last = current
+                }
+                changed_at = now
+            }
+            if changed_at >= 0i64 && quiet_enough(changed_at, now) {
+                changed_at = -1i64
+                let wall: i64 = std.sys.Clock.wall().ns
+                let run_dir: str = "$state_dir/backups/run.$wall"
+                let attempts: u64 = 0u64
+                let done: bool = false
+                while attempts < 50u64 && !done {
+                    match sync_locked(home.clone(), state_dir.clone(), run_dir.clone(), Options { dry_run: false, plain: plain_flag, help: false, paths: [], repo: repo.clone(), watch: false }, wall)? {
+                        .Some(summary) => {
+                            done = true
+                            if changed(summary.clone()) || !summary.kept.is_empty() || !summary.failed.is_empty() {
+                                for line in lines(summary.clone(), plain_flag) { std.sys.Stdio.eprintln(line) }
+                            }
+                            if exit_code(summary.clone()) == 1u8 {
+                                if should_notify(failed) { notify_failure() }
+                                failed = true
+                            } else {
+                                failed = false
+                            }
+                        },
+                        .None => {
+                            attempts += 1u64
+                            let _ = std.sys.Signals.wait(w, Option.Some(100_000_000u64))?
+                        },
+                    }
+                }
+                // The sync's own writes are the next baseline, so they cannot retrigger it.
+                last = watch_stamps(repo.clone(), home.clone(), entries.clone())?
+            }
+        }
+        let pause_wait: u64 = if !(paused is Pause.Run) {
+            500_000_000u64
+        } else if changed_at >= 0i64 {
+            100_000_000u64
+        } else {
+            2_000_000_000u64
+        }
+        let got: Option<std.sys.Signal> = std.sys.Signals.wait(w, Option.Some(pause_wait))?
+        if got is .Some(_) { stop = true }
+    }
+    0u8
+}

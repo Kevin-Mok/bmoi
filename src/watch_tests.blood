@@ -1,0 +1,116 @@
+/// Tests for `watch`: argument parsing, pause rules, quiet timing, own-write snapshots and
+/// the once-per-failure notification.
+namespace bmoi
+
+priv fn watch_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match std.path.parent_view(path) {
+        .Some(value) => std.sys.Fs.make_dir_all(value.to_owned())?,
+        .None => (),
+    };
+    std.sys.write_text(path, text)?
+}
+
+test "watch is the first positional word and refuses dry-run and PATH limits" {
+    let empty: Options = Options { dry_run: false, plain: false, help: false, paths: [], repo: "", watch: false }
+    let plain: Options = parse_args(["watch"], false) ?? empty
+    assert plain.watch && !plain.dry_run && plain.paths.is_empty()
+    let with_flags: Options = parse_args(["--plain", "--repo", "/r", "watch"], false) ?? empty
+    assert with_flags.watch && with_flags.plain && with_flags.repo == "/r"
+    let not_first: Options = parse_args(["a.conf", "watch"], false) ?? empty
+    assert !not_first.watch && not_first.paths.len() == 2u64
+    let dry: bool = try {
+        let _ = parse_args(["watch", "--dry-run"], false)?
+        false
+    } catch { Fault { path, .. } => path == "watch" }
+    assert dry
+    let with_path: bool = try {
+        let _ = parse_args(["watch", "a.conf"], false)?
+        false
+    } catch { Fault { path, .. } => path == "watch" }
+    assert with_path
+}
+
+test "a main branch is the only running head" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("watch-pause")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let repo: str = std.r#test.TempDir.join(d, "repo")?
+        std.sys.Fs.make_dir_all(std.path.join(repo, ".git"))?
+        watch_put(std.path.join(repo, ".git/HEAD"), "ref: refs/heads/main\n")?
+        assert pause_of(repo)? is Pause.Run
+        watch_put(std.path.join(repo, ".git/HEAD"), "ref: refs/heads/feature\n")?
+        assert pause_of(repo)? is Pause.OffMain
+        watch_put(std.path.join(repo, ".git/HEAD"), "0123456789abcdef\n")?
+        assert pause_of(repo)? is Pause.OffMain
+    }
+}
+
+test "rebase, merge, pick and lock markers pause a run" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("watch-marks")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let repo: str = std.r#test.TempDir.join(d, "repo")?
+        let git: str = std.path.join(repo, ".git")
+        std.sys.Fs.make_dir_all(git)?
+        watch_put(std.path.join(git, "HEAD"), "ref: refs/heads/main\n")?
+        assert pause_of(repo)? is Pause.Run
+        for marker in ["rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "index.lock"] {
+            let path: str = std.path.join(git, marker)
+            if marker == "rebase-merge" || marker == "rebase-apply" {
+                std.sys.Fs.make_dir_all(path)?
+            } else {
+                watch_put(path, "x")?
+            }
+            assert pause_of(repo)? is Pause.Operation
+            try { std.sys.Fs.remove_tree(path)? } catch { std.sys.IoError { .. } => std.sys.Fs.remove(path)? }
+        }
+    }
+}
+
+test "a .git file means a worktree and is not watched" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("watch-worktree")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let repo: str = std.r#test.TempDir.join(d, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        watch_put(std.path.join(repo, ".git"), "gitdir: /elsewhere/.git/worktrees/x\n")?
+        assert pause_of(repo)? is Pause.Worktree
+    }
+}
+
+test "the quiet window is 300 ms since the last change" {
+    assert !quiet_enough(0i64, 299_999_999i64)
+    assert quiet_enough(0i64, 300_000_000i64)
+    assert quiet_enough(100_000i64, 400_000_000i64)
+    assert !quiet_enough(100_000i64, 300_050_000i64)
+}
+
+test "a missing live file is its own stamp and a scan sees its own writes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("watch-scan")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let repo: str = std.r#test.TempDir.join(d, "repo")?
+        let home: str = std.r#test.TempDir.join(d, "home")?
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.make_dir_all(home)?
+        watch_put(std.path.join(repo, "dot_x"), "one\n")?
+        let e: Entry = Entry { target: ".x", source: "dot_x", kind: Kind.File, exec: false, owner_only: false }
+        let entries: Vec<Entry> = [e.clone()]
+        let missing: Vec<Stamp> = watch_stamps(repo.clone(), home, entries.clone())?
+        assert missing.len() == 3u64
+        // The missing live target still has a stamp of its own (inode zero).
+        assert missing[1u64].inode == 0u64
+        watch_put(std.path.join(home, ".x"), "")?
+        let empty_live: Vec<Stamp> = watch_stamps(repo.clone(), home, entries.clone())?
+        assert stamps_differ(missing, empty_live.clone())
+        // What a sync writes is the next baseline, so it does not trigger again.
+        let after: Vec<Stamp> = watch_stamps(repo.clone(), home, entries)?
+        assert !stamps_differ(empty_live, after)
+    }
+}
+
+test "only the first failure in a row notifies" {
+    assert should_notify(false)
+    assert !should_notify(true)
+    assert should_notify(false)
+}

@@ -24,6 +24,19 @@ bmoi                                  # use the repo from the config file
 
 State and backups are in `~/.local/state/bmoi/`.
 
+## Watch
+
+`bmoi watch [--repo DIR] [--plain]` keeps syncing: it scans every listed repo
+and live file every 2 seconds, waits for 300 ms of quiet, then runs the same
+locked sync. It pauses while the repo is not on `main` or while git holds a
+merge, rebase, cherry-pick or index marker; worktrees are not watched. SIGINT
+and SIGTERM stop it cleanly. `sync-paths` is reloaded when it changes, so added
+or removed lines take effect without a restart.
+
+A live edit whose bytes look like a GitHub, OpenAI, Slack or AWS key, or a
+private key block, is left in place and reported instead of copied into the
+repo.
+
 ## Where the dotfiles are
 
 `--repo DIR` wins. Without it, bmoi reads one setting from
