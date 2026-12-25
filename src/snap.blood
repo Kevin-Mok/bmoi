@@ -48,6 +48,27 @@ pub fn snap_source(path: str, kind: Kind, old: Stamp, saved_at: i64) -> Snapped 
     Snapped { snap: Snap { live: Live.Other, hash: "", len: 0, mode: 0 }, stamp: stamp_of(st, "") }
 }
 
+/// A template source's snapshot: the raw file supplies identity and mode, while the rendered
+/// bytes supply length and hash. Rendering happens on every scan, so no stamp cache is reused.
+pub fn snap_template(path: str, rendered: str) -> Snapped needs { std.sys.Fs } fails { Fault } {
+    let st: std.sys.Stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: why, .. } => fail io_fault(path, why),
+    };
+    if !(st.kind is std.sys.FileKind.File) {
+        return Snapped { snap: Snap { live: Live.Other, hash: "", len: 0, mode: 0 }, stamp: stamp_of(st, "") }
+    }
+    let hash: str = hex_digest(std.bytes.of_str(rendered.clone()))
+    let len: u64 = rendered.len
+    let stamp: Stamp = Stamp {
+        len: len,
+        mtime: st.modified.ns,
+        ctime: st.changed.ns,
+        inode: st.inode,
+        hash: hash.clone(),
+    }
+    Snapped { snap: Snap { live: Live.File, hash: hash, len: len, mode: mode_of(st) }, stamp: stamp }
+}
+
 /// A regular file's snapshot, hashing the bytes unless the stamp still matches.
 priv fn snap_file(path: str, st: std.sys.Stat, old: Stamp, saved_at: i64) -> Snapped
     needs { std.sys.Fs } fails { Fault }

@@ -202,17 +202,18 @@ test "a duplicate target is rejected, naming both sources" {
     }
 }
 
-test "a template suffix is rejected, naming the file" {
+test "a template suffix is accepted with the template kind" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("catalog")?
         defer std.r#test.TempDir.close_quiet(move d)
         let repo: str = std.r#test.TempDir.join(d, "repo")?
         std.sys.Fs.make_dir_all(repo)?
         put(std.path.join(repo, "dot_x.tmpl"), "x")?
-        let f: Option<Fault> = failed(std.text.concat(HEADER, "\"dot_x.tmpl\"\n"), repo)?
-        let .Some(fault) = f else { assert false }
-        assert fault.path == std.path.join(repo, "dot_x.tmpl")
-        assert fault.what.contains("template")
+        let got: Vec<Entry> = parse_catalog(std.text.concat(HEADER, "\"dot_x.tmpl\"\n"), repo)?
+        assert got.len() == 1u64
+        assert got[0].source == "dot_x.tmpl"
+        assert got[0].target == ".x"
+        assert got[0].kind is .Template
     }
 }
 
@@ -369,4 +370,75 @@ test "repo_of prefers --repo, then the config file, and names both when neither 
         assert fault.path == "repo"
         assert fault.what.contains("--repo")
     }
+}
+
+test "config data reads strings, integers and booleans and ignores other tables" {
+    let text: str = "repo = \"/repo\"\n[data]\nhostname = \"nzxt\"\ngui = true\next_kb = false\ncount = -3\nquoted = \"a = b # c\"\n[other]\nignored = true\n"
+    let data: Map<str, Value> = parse_data(text, "/cfg")?
+    assert data.len() == 5u64
+    match data.lookup("hostname") {
+        .Some(v) => match v {
+            .Text { text } => assert text == "nzxt",
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+    match data.lookup("gui") {
+        .Some(v) => match v {
+            .Bool { flag } => assert flag,
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+    match data.lookup("ext_kb") {
+        .Some(v) => match v {
+            .Bool { flag } => assert !flag,
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+    match data.lookup("count") {
+        .Some(v) => match v {
+            .Int { n } => assert n == -3i64,
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+    match data.lookup("quoted") {
+        .Some(v) => match v {
+            .Text { text } => assert text == "a = b # c",
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+    assert data.lookup("ignored") is .None
+    assert data.lookup("repo") is .None
+}
+
+test "config data keeps dotted keys flat for nested template lookups" {
+    let data: Map<str, Value> = parse_data("[data]\na.b = \"nested\"\n", "/cfg")?
+    match data.lookup("a.b") {
+        .Some(v) => match v {
+            .Text { text } => assert text == "nested",
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+test "malformed config data is a fault naming the config and line" {
+    let f: Option<Fault> = try {
+        let _ = parse_data("[data]\ngui = maybe\n", "/cfg")?
+        Option.None
+    } catch { Fault { path, what } => Option.Some(Fault { path: path, what: what }) }
+    let .Some(fault) = f else { assert false }
+    assert fault.path == "/cfg"
+    assert fault.what.contains("line 2")
+    let unterminated: Option<Fault> = try {
+        let _ = parse_data("[data]\nname = \"open\n", "/cfg")?
+        Option.None
+    } catch { Fault { path, what } => Option.Some(Fault { path: path, what: what }) }
+    let .Some(bad) = unterminated else { assert false }
+    assert bad.what.contains("line 2")
+    assert bad.what.contains("string")
 }

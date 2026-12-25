@@ -9,6 +9,21 @@ pub fn backup(repo: str, source: str, run_dir: str) needs { std.sys.Fs, std.os.L
     repo_write_private(to, bytes.view_of(), "backup")?
 }
 
+/// Copies an existing live file into the run's backup folder before `--adopt` replaces it.
+pub fn backup_live(home: str, target: str, run_dir: str) needs { std.sys.Fs, std.os.Libc } fails { Fault } {
+    let live: str = std.path.join(home, target)
+    let stat: Option<std.sys.Stat> = repo_stat(live.clone())?
+    let st: std.sys.Stat = match stat {
+        .Some(value) => value,
+        .None => return,
+    };
+    if !(st.kind is std.sys.FileKind.File) { return }
+    let bytes: Vec<u8> = repo_read(live, "cannot read the live file for its backup")?
+    let to: str = std.path.join(std.path.join(run_dir, "live"), target)
+    repo_ensure_parent(to.clone())?
+    repo_write_private(to, bytes.view_of(), "live backup")?
+}
+
 pub fn import_live(home: str, repo: str, e: Entry, run_dir: str, seen: Stamp) -> Outcome needs { std.sys.Fs, std.os.Libc } fails { Fault } {
     if !((e.kind is Kind.File) || (e.kind is Kind.Link)) { return .Kept };
     let live: str = std.path.join(home, e.target)

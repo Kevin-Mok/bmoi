@@ -8,7 +8,7 @@ pub enum Kind { File, Link, Template, Unsupported }
 pub enum Live { Missing, File, Link, Other }
 
 @derive(std.Eq, std.Show, Copy)
-pub enum Action { Same, WriteLive, FixMode, Import, KeepType, KeepUnsupported, KeepNoBaseline }
+pub enum Action { Same, WriteLive, FixMode, Import, KeepType, KeepUnsupported, KeepNoBaseline, KeepTemplate }
 
 /// `Kept`: left alone on purpose. `Raced`: the file changed since it was looked at, nothing written.
 @derive(std.Eq, std.Show, Copy)
@@ -45,7 +45,7 @@ pub struct State {
 pub struct Fault { pub path: str, pub what: str }
 
 @derive(std.Eq, std.Show)
-pub struct Options { pub dry_run: bool, pub plain: bool, pub help: bool, pub paths: Vec<str>, pub repo: str, pub watch: bool }
+pub struct Options { pub dry_run: bool, pub plain: bool, pub help: bool, pub paths: Vec<str>, pub repo: str, pub watch: bool, pub adopt: bool }
 
 @derive(std.Eq, std.Show)
 pub struct Summary {

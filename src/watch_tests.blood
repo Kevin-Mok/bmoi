@@ -11,7 +11,7 @@ priv fn watch_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoE
 }
 
 test "watch is the first positional word and refuses dry-run and PATH limits" {
-    let empty: Options = Options { dry_run: false, plain: false, help: false, paths: [], repo: "", watch: false }
+    let empty: Options = Options { dry_run: false, plain: false, help: false, paths: [], repo: "", watch: false, adopt: false }
     let plain: Options = parse_args(["watch"], false) ?? empty
     assert plain.watch && !plain.dry_run && plain.paths.is_empty()
     let with_flags: Options = parse_args(["--plain", "--repo", "/r", "watch"], false) ?? empty
@@ -97,7 +97,7 @@ test "a missing live file is its own stamp and a scan sees its own writes" {
         let e: Entry = Entry { target: ".x", source: "dot_x", kind: Kind.File, exec: false, owner_only: false }
         let entries: Vec<Entry> = [e.clone()]
         let missing: Vec<Stamp> = watch_stamps(repo.clone(), home, entries.clone())?
-        assert missing.len() == 3u64
+        assert missing.len() == 4u64
         // The missing live target still has a stamp of its own (inode zero).
         assert missing[1u64].inode == 0u64
         watch_put(std.path.join(home, ".x"), "")?

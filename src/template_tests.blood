@@ -1,0 +1,133 @@
+/// Tests for the small template renderer: text, variables, conditionals, expressions,
+/// literal braces, whitespace, built-ins and the faults a bad template reports.
+namespace bmoi
+
+priv fn sample_data() -> Map<str, Value> {
+    let data: Map<str, Value> = Map.new()
+    data.insert("name", Value.Text { text: "Kevin" })
+    data.insert("count", Value.Int { n: 7i64 })
+    data.insert("gui", Value.Bool { flag: true })
+    data.insert("off", Value.Bool { flag: false })
+    data.insert("x", Value.Text { text: "a" })
+    data.insert("a.b", Value.Text { text: "nested" })
+    data
+}
+
+test "plain text renders byte for byte" {
+    let data: Map<str, Value> = Map.new()
+    let text: str = "line one\nline two\n"
+    assert render_template(text, data, "/repo/dot_x.tmpl")? == text
+}
+
+test "a variable renders text, integer and boolean values" {
+    let data: Map<str, Value> = sample_data()
+    let out: str = render_template("{{ .name }} {{ .count }} {{ .gui }} {{ .a.b }}", data, "/repo/dot_x.tmpl")?
+    assert out == "Kevin 7 true nested"
+}
+
+test "nested if and else choose the right branches" {
+    let data: Map<str, Value> = sample_data()
+    let src: str = "A{{ if .gui }}B{{ if .off }}C{{ else }}D{{ end }}E{{ else }}F{{ end }}G\n"
+    assert render_template(src.clone(), data.clone(), "/repo/dot_x.tmpl")? == "ABDEG\n"
+    let other: Map<str, Value> = Map.new()
+    other.insert("gui", Value.Bool { flag: false })
+    other.insert("off", Value.Bool { flag: false })
+    assert render_template(src, other, "/repo/dot_x.tmpl")? == "AFG\n"
+}
+
+test "an else-if chain takes the first true branch" {
+    let src: str = "{{ if eq .x \"a\" }}A{{ else if eq .x \"b\" }}B{{ else if eq .x \"c\" }}C{{ else }}D{{ end }}"
+    let b: Map<str, Value> = Map.new()
+    b.insert("x", Value.Text { text: "b" })
+    assert render_template(src.clone(), b, "/repo/dot_x.tmpl")? == "B"
+    let c: Map<str, Value> = Map.new()
+    c.insert("x", Value.Text { text: "c" })
+    assert render_template(src.clone(), c, "/repo/dot_x.tmpl")? == "C"
+    let z: Map<str, Value> = Map.new()
+    z.insert("x", Value.Text { text: "z" })
+    assert render_template(src, z, "/repo/dot_x.tmpl")? == "D"
+}
+
+test "eq, and, or, not and parentheses evaluate conditions" {
+    let data: Map<str, Value> = sample_data()
+    let src: str = "{{ if and (eq .x \"a\") (not .off) }}yes{{ else }}no{{ end }} {{ if or .off .gui }}on{{ else }}off{{ end }}"
+    assert render_template(src, data, "/repo/dot_x.tmpl")? == "yes on"
+}
+
+test "a quoted literal action outputs braces untouched" {
+    let data: Map<str, Value> = Map.new()
+    let src: str = "a{{\"{{ else }}\"}}b"
+    assert render_template(src, data, "/repo/dot_x.tmpl")? == "a{{ else }}b"
+}
+
+test "whitespace outside actions survives including newlines after actions" {
+    let data: Map<str, Value> = sample_data()
+    let src: str = "A\n{{ if .gui }}\nB\n{{ end }}\nC\n"
+    assert render_template(src, data, "/repo/dot_x.tmpl")? == "A\n\nB\n\nC\n"
+}
+
+test "an unterminated action faults naming the source" {
+    let data: Map<str, Value> = Map.new()
+    let got: Option<Fault> = try {
+        let _ = render_template("hello {{ .name", data, "/repo/dot_x.tmpl")?
+        Option.None
+    } catch { Fault { path, what } => Option.Some(Fault { path: path, what: what }) }
+    let .Some(f) = got else { assert false }
+    assert f.path == "/repo/dot_x.tmpl"
+    assert f.what.contains("unterminated")
+}
+
+test "a dangling end faults naming the source" {
+    let data: Map<str, Value> = Map.new()
+    let got: Option<Fault> = try {
+        let _ = render_template("{{ end }}", data, "/repo/dot_x.tmpl")?
+        Option.None
+    } catch { Fault { path, what } => Option.Some(Fault { path: path, what: what }) }
+    let .Some(f) = got else { assert false }
+    assert f.path == "/repo/dot_x.tmpl"
+    assert f.what.contains("dangling")
+}
+
+test "a missing key faults naming the source and the key" {
+    let data: Map<str, Value> = sample_data()
+    let got: Option<Fault> = try {
+        let _ = render_template("{{ .missing }}", data, "/repo/dot_x.tmpl")?
+        Option.None
+    } catch { Fault { path, what } => Option.Some(Fault { path: path, what: what }) }
+    let .Some(f) = got else { assert false }
+    assert f.path == "/repo/dot_x.tmpl"
+    assert f.what.contains("missing")
+}
+
+test "built-ins: kernel hostname, USER username, home, source and os" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cfg: Map<str, Value> = Map.new()
+        cfg.insert("hostname", Value.Text { text: "nzxt" })
+        cfg.insert("user", Value.Text { text: "fallback" })
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("USER", "alice")
+            std.sys.Env.Test.set("HOSTNAME", "envhost")
+            let want_host: str = std.text.trim(std.sys.Fs.read_text("/proc/sys/kernel/hostname")?)
+            let data: Map<str, Value> = template_data("/home/a", "/repo", cfg.clone())
+            let out: str = render_template("{{ .chezmoi.hostname }} {{ .chezmoi.username }} {{ .chezmoi.homeDir }} {{ .chezmoi.sourceDir }} {{ .chezmoi.os }}", data.clone(), "/repo/dot_x.tmpl")?
+            assert out == "${want_host} alice /home/a /repo linux"
+            let key: str = render_template("{{ .hostname }}", data, "/repo/dot_x.tmpl")?
+            assert key == "nzxt"
+        }
+    }
+}
+
+test "username falls back to config data user when USER is unset" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cfg: Map<str, Value> = Map.new()
+        cfg.insert("user", Value.Text { text: "bob" })
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.unset("USER")
+            std.sys.Env.Test.unset("HOSTNAME")
+            let data: Map<str, Value> = template_data("/home/b", "/repo", cfg)
+            let out: str = render_template("{{ .chezmoi.username }}|{{ .chezmoi.hostname }}", data, "/repo/dot_x.tmpl")?
+            let want_host: str = std.text.trim(std.sys.Fs.read_text("/proc/sys/kernel/hostname")?)
+            assert out == "bob|${want_host}"
+        }
+    }
+}

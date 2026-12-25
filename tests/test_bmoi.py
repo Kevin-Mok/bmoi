@@ -25,6 +25,7 @@ HEADER = {"default": "deny", "format": "exact-allowlist", "exclude_preserved_tar
 UPDATED = "updated"
 SAVED = "saved"
 LEFT_ALONE = "left alone"
+KERNEL_HOST = Path("/proc/sys/kernel/hostname").read_text().strip()
 CHECKED = " checked in "
 
 
@@ -632,6 +633,7 @@ def test_usage_help_and_plain_output(sandbox, bmoi):
     helped = sandbox.run(bmoi, "--help")
     expect(helped, 0)
     assert "usage: bmoi" in helped.stdout and "--repo" in helped.stdout
+    assert "--adopt" in helped.stdout
     unknown = sandbox.run(bmoi, "--bogus")
     expect(unknown, 2, "an unknown flag is a usage error")
     assert "unknown option" in (unknown.stdout + unknown.stderr)
@@ -762,13 +764,119 @@ def test_catalog_rejects_duplicate_targets(sandbox, bmoi):
     assert not sandbox.live(".dup").exists()
 
 
-def test_catalog_rejects_template_suffixes(sandbox, bmoi):
-    sandbox.source("dot_x.tmpl", "value = {{ .chezmoi.os }}\n", listed=False)
+def test_template_renders_with_builtins_and_typed_data(sandbox, bmoi):
+    source = sandbox.source(
+        "dot_x.tmpl",
+        "{{ .chezmoi.hostname }} {{ if .gui }}on{{ else }}off{{ end }} "
+        "{{ .count }} {{ if .flag }}yes{{ else }}no{{ end }}\n",
+        listed=False,
+    )
     sandbox.catalog("dot_x.tmpl")
+    sandbox.set_config(
+        f'repo = "{sandbox.repo}"\n'
+        "[data]\n"
+        'hostname = "nzxt"\n'
+        "gui = true\n"
+        "count = 7\n"
+        "flag = false\n"
+    )
+    proc = sandbox.run(bmoi, "--adopt")
+    expect(proc, 0)
+    live = sandbox.live(".x")
+    assert live.read_text() == f"{KERNEL_HOST} on 7 no\n"
+    assert source.read_text().startswith("{{ .chezmoi.hostname }}")
+    state = json.loads(sandbox.state_file().read_text())
+    assert any(entry["kind"] == "Template" for entry in state["entries"])
+
+    # Editing the config data changes the rendered source and re-renders live.
+    sandbox.set_config(
+        f'repo = "{sandbox.repo}"\n'
+        "[data]\n"
+        'hostname = "nzxt"\n'
+        "gui = false\n"
+        "count = 8\n"
+        "flag = true\n"
+    )
+    proc = sandbox.run(bmoi)
+    expect(proc, 0)
+    assert live.read_text() == f"{KERNEL_HOST} off 8 yes\n"
+
+
+def test_template_live_edit_is_kept_and_never_imported(sandbox, bmoi):
+    source = sandbox.source(
+        "dot_x.tmpl",
+        "{{ .chezmoi.hostname }} {{ if .gui }}on{{ else }}off{{ end }}\n",
+        listed=False,
+    )
+    sandbox.catalog("dot_x.tmpl")
+    sandbox.set_config(f'repo = "{sandbox.repo}"\n[data]\nhostname = "nzxt"\ngui = true\n')
+    expect(sandbox.run(bmoi, "--adopt"), 0)
+    live = sandbox.live(".x")
+    assert live.read_text() == f"{KERNEL_HOST} on\n"
+    original = source.read_text()
+    live.write_text("manual live edit\n")
+    proc = sandbox.run(bmoi)
+    expect(proc, 3, "a template live edit must be left alone")
+    assert LEFT_ALONE in proc.stdout and ".x" in proc.stdout
+    assert "live file is not template source" in proc.stdout
+    assert live.read_text() == "manual live edit\n"
+    assert source.read_text() == original
+    assert sandbox.backups() == []
+
+
+def test_template_fault_fails_only_its_own_file(sandbox, bmoi):
+    sandbox.source("dot_good.tmpl", "{{ .chezmoi.os }}\n", listed=False)
+    sandbox.source("dot_bad.tmpl", "{{ .missing }}\n", listed=False)
+    sandbox.catalog("dot_good.tmpl", "dot_bad.tmpl")
+    proc = sandbox.run(bmoi, "--adopt")
+    expect(proc, 1, "one bad template must not stop the rest")
+    assert sandbox.live(".good").read_text() == "linux\n"
+    assert not sandbox.live(".bad").exists()
+    assert "dot_bad.tmpl" in proc.stdout
+    assert "missing" in proc.stdout
+
+
+def test_adopt_backs_up_a_differing_live_file_before_overwrite(sandbox, bmoi):
+    source = sandbox.source("dot_plain", "repo version\n")
+    live = sandbox.write_live(".plain", "pre-existing live\n")
+    kept = sandbox.run(bmoi)
+    expect(kept, 3, "without --adopt a no-baseline difference stays put")
+    assert live.read_text() == "pre-existing live\n"
+    assert sandbox.backups() == []
+
+    adopted = sandbox.run(bmoi, "--adopt")
+    expect(adopted, 0, "--adopt overwrites after backup")
+    assert live.read_text() == "repo version\n"
+    assert any(path.read_bytes() == b"pre-existing live\n" for path in sandbox.backups()), \
+        "the overwritten live bytes must be backed up"
+    assert source.read_text() == "repo version\n"
+
+    # Later runs use the recorded baseline normally.
+    source.write_text("repo next\n")
+    expect(sandbox.run(bmoi), 0)
+    assert live.read_text() == "repo next\n"
+
+
+def test_malformed_config_data_fails(sandbox, bmoi):
+    sandbox.source("dot_plain", "plain\n")
+    sandbox.set_config(f'repo = "{sandbox.repo}"\n[data]\ngui = maybe\n')
     proc = sandbox.run(bmoi)
     expect(proc, 1)
-    assert "dot_x.tmpl" in proc.stderr and "template" in proc.stderr
-    assert not sandbox.live(".x").exists()
+    assert "config.toml" in proc.stderr and "line 3" in proc.stderr
+    assert not sandbox.live(".plain").exists()
+
+
+def test_watch_template_data_edit_rerenders(sandbox, bmoi):
+    sandbox.git_init()
+    sandbox.source("dot_x.tmpl", "{{ if .gui }}on{{ else }}off{{ end }}\n", listed=False)
+    sandbox.catalog("dot_x.tmpl")
+    sandbox.set_config(f'repo = "{sandbox.repo}"\n[data]\ngui = true\n')
+    expect(sandbox.run(bmoi, "--adopt"), 0)
+    assert sandbox.live(".x").read_text() == "on\n"
+    with watching(sandbox, bmoi):
+        sandbox.set_config(f'repo = "{sandbox.repo}"\n[data]\ngui = false\n')
+        assert wait_until(lambda: sandbox.live(".x").read_text() == "off\n"), \
+            "a config data edit must trigger a re-render while watching"
 
 
 def test_catalog_rejects_unknown_unsupported_attributes(sandbox, bmoi):

@@ -2,7 +2,7 @@
 # install: one-shot, opinionated Ubuntu setup for Kevin's CLI.
 #
 # Installs the apt packages this setup needs, the Blood toolchain, builds bmoi,
-# applies the linux-config dotfiles with chezmoi, makes fish the login shell, and
+# applies the linux-config dotfiles with bmoi, makes fish the login shell, and
 # seeds bmoi's sync record. It overwrites live files that already exist.
 #
 # usage: scripts/install [--dry-run] [--yes] [--plain] [--quiet] [--json]
@@ -31,25 +31,33 @@ bmoi_dest=${BMOI_DEST:-$HOME/.local/bin/bmoi}
 
 dry=0 yes=0 plain=${CLI_PLAIN:-0} quiet=0 json=0
 do_shell=1 do_dotfiles=1 do_ai=1 do_services=1
+repo_arg=''
 
 usage() {
   cat <<'USAGE'
-usage: install [--dry-run] [--yes] [--plain] [--quiet] [--json]
+usage: install [DOTFILES_REPO] [--dry-run] [--yes] [--plain] [--quiet] [--json]
                [--no-shell] [--no-dotfiles] [--no-ai] [--no-services]
 
 One-shot Ubuntu setup: apt dependencies, Blood, bmoi, the linux-config
 dotfiles, fish as the login shell, and the bmoi watch unit.
 
+  DOTFILES_REPO   HTTPS URL or local checkout of the dotfiles to apply
+                  (default https://github.com/Kevin-Mok/ai-cli-workflow.git)
   --dry-run       print the plan; run nothing that changes the system
   --yes           use non-interactive sudo (passwordless sudo required)
   --no-shell      do not change the login shell to fish
-  --no-dotfiles   do not run chezmoi apply
+  --no-dotfiles   do not apply the dotfiles
   --no-ai         skip setup-dotfiles (plugins, skills, Context Mode)
   --no-services   do not enable the systemd user units
   --plain         ASCII labels, no emoji
   --quiet         progress only on failure; still prints --json output
   --json          print one machine-readable result object on stdout
   -h, --help      show this help
+
+Examples:
+  install                                   your own dotfiles, default repo
+  install https://github.com/you/dotfiles   another HTTPS repo
+  install ~/linux-config                    apply a local checkout
 
 Environment: BMOI_DIR, DOTFILES_DIR, BMOI_URL, DOTFILES_URL, BLOOD_VERSION,
 BMOI_DEST, BLOOD_TARBALL, BLOOD_SHA256. Defaults: ~/coding/bmoi, ~/linux-config,
@@ -93,7 +101,16 @@ while [ $# -gt 0 ]; do
     --no-dotfiles) do_dotfiles=0 ;;
     --no-ai) do_ai=0 ;;
     --no-services) do_services=0 ;;
-    *) printf 'error: unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+    -*) printf 'error: unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+    *)
+      if [ -n "$repo_arg" ]; then
+        printf 'error: only one dotfiles repo can be given (got %s and %s)\n' "$repo_arg" "$1" >&2
+        usage >&2
+        exit 2
+      fi
+      repo_arg=$1
+      dotfiles_url=$1
+      ;;
   esac
   shift
 done
@@ -110,6 +127,38 @@ sudo_run() {
 }
 
 require_cmd() { command -v "$1" >/dev/null 2>&1 || die "$1 is required but not installed"; }
+
+# Writes the machine-local bmoi config once: template data plus the repo path.
+write_bmoi_config() {
+  local cfg=$HOME/.config/bmoi/config.toml gui=false host
+  if [ -e "$cfg" ]; then say '✅' "bmoi config exists: $cfg"; return 0; fi
+  if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then gui=true; fi
+  host=$(hostname -s 2>/dev/null || echo ubuntu)
+  if [ "$dry" = 1 ]; then
+    say '·' "would write $cfg (repo=$dotfiles_dir, gui=$gui, hostname=$host)"
+    return 0
+  fi
+  mkdir -p "$(dirname "$cfg")"
+  cat >"$cfg" <<EOF
+repo = "$dotfiles_dir"
+
+[data]
+    hostname = "$host"
+    gui = $gui
+    ext_kb = false
+    linux_os = "ubuntu"
+    mailHost = "mail.example.com"
+    mailPort = 465
+    mailTlsStarttls = "off"
+    mailAddress = "user@example.com"
+    mailRealName = "User"
+    calendarHost = "cal.example.com"
+    calendarPath = "/cal.php/calendars/User/default"
+    calendarUsername = "User"
+    migrationOffline = true
+EOF
+  say '✅' "wrote $cfg"
+}
 
 # Tools this installer puts in ~/.local/bin (chezmoi, bmoi) must be found.
 export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
@@ -152,17 +201,9 @@ fi
 record packages ok
 
 if command -v chezmoi >/dev/null 2>&1; then
-  say '✅' "chezmoi already installed: $(command -v chezmoi)"
-else
-  say '🔄' 'install chezmoi into ~/.local/bin'
-  if [ "$dry" = 1 ]; then
-    say '·' 'would run: sh -c "$(curl -fsLS get.chezmoi.io)" -- -b ~/.local/bin'
-  else
-    mkdir -p "$HOME/.local/bin"
-    sh -c "$(curl -fsLS get.chezmoi.io)" -- -b "$HOME/.local/bin" >&2
-  fi
+  say '·' "chezmoi is installed but unused; bmoi owns placement"
 fi
-record chezmoi ok
+record chezmoi skipped
 
 # -----------------------------------------------------------------------------
 
@@ -255,56 +296,38 @@ record build ok
 phase '🪄' 'Dotfiles'
 if [ "$do_dotfiles" = 1 ]; then
   [ -d "$dotfiles_dir" ] || die "no dotfiles checkout at $dotfiles_dir"
-  cfg="$HOME/.config/chezmoi/chezmoi.toml"
-  if [ -e "$cfg" ]; then
-    say '✅' "chezmoi config exists: $cfg"
-  else
-    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then gui=true; else gui=false; fi
-    host=$(hostname -s 2>/dev/null || echo ubuntu)
-    if [ "$dry" = 1 ]; then
-      say '·' "would write $cfg (sourceDir=$dotfiles_dir, gui=$gui, hostname=$host)"
-    else
-      mkdir -p "$(dirname "$cfg")"
-      cat >"$cfg" <<EOF
-sourceDir = "$dotfiles_dir"
-
-[data]
-    hostname = "$host"
-    gui = $gui
-    ext_kb = false
-    linux_os = "ubuntu"
-    mailHost = "mail.example.com"
-    mailPort = 465
-    mailTlsStarttls = "off"
-    mailAddress = "user@example.com"
-    mailRealName = "User"
-    calendarHost = "cal.example.com"
-    calendarPath = "/cal.php/calendars/User/default"
-    calendarUsername = "User"
-    migrationOffline = true
-EOF
-      say '✅' "wrote $cfg"
-    fi
-  fi
+  write_bmoi_config
+  state="${XDG_STATE_HOME:-$HOME/.local/state}/bmoi/state.json"
+  # The first run adopts every no-baseline file (with a live backup) and renders
+  # templates; later runs keep normal two-way sync.
+  adopt=()
+  if [ ! -e "$state" ]; then adopt=(--adopt); fi
   if [ "$dry" = 1 ]; then
-    say '·' "would run chezmoi apply --force --source $dotfiles_dir (overwrites live files)"
+    say '·' "would run bmoi --repo $dotfiles_dir --plain ${adopt[*]}"
   else
-    say '🔄' 'chezmoi apply --force'
-    chezmoi --source "$dotfiles_dir" apply --force || fail 'chezmoi apply failed'
+    say '🔄' "bmoi --repo $dotfiles_dir ${adopt[*]}"
+    set +e
+    "$bmoi_dest" --repo "$dotfiles_dir" --plain "${adopt[@]}"
+    rc=$?
+    set -e
+    case $rc in
+      0) say '✅' 'dotfiles applied' ;;
+      3) say '⚠️' 'bmoi left some live files alone; rerun bmoi to see them' ;;
+      *) fail "bmoi exited $rc" ;;
+    esac
   fi
   record dotfiles ok
 
-  # The tracked source is scrubbed for publication: it says /home/example and
-  # example-user. Put the real home and user back in the applied files.
+  # Plain files still carry the publication placeholders. Rendered templates do
+  # not: their source uses .chezmoi.homeDir, so only the plain copies are fixed.
   phase '🧷' 'Home paths'
   if [ "$dry" = 1 ]; then
-    say '·' 'would replace /home/example and example-user in applied shell and tool config'
+    say '·' 'would replace /home/example and example-user in plain shell, script and app config'
   else
     roots=()
-    for p in "$HOME/.config" "$HOME/.codex/config.toml" "$HOME/.codex/hooks.json" \
-             "$HOME/aliases/key_files" "$HOME/aliases/key_aliases" \
-             "$HOME/scripts" "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.vimrc" \
-             "$HOME/.xinitrc" "$HOME/.gitconfig" "$HOME/.taskrc"; do
+    for p in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.tmux.conf" \
+             "$HOME/.codex/config.toml" "$HOME/.codex/hooks.json" \
+             "$HOME/.config/fish/functions" "$HOME/scripts"; do
       [ -e "$p" ] && roots+=("$p")
     done
     hits=()
@@ -331,8 +354,13 @@ fi
 
 phase '🔗' 'Aliases and script paths'
 if [ "$dry" = 1 ]; then
-  say '·' 'would run ~/scripts/sync-shortcuts and ~/scripts/link-claude-skills'
+  say '·' 'would run link-agents, ~/scripts/sync-shortcuts and ~/scripts/link-claude-skills'
 else
+  agents="$dotfiles_dir/scripts/setup/link-agents.sh"
+  if [ -x "$agents" ]; then
+    say '🔄' 'link-agents'
+    (cd "$dotfiles_dir" && bash "$agents") || say '⚠️' 'link-agents failed; harness instruction links may be stale'
+  fi
   if [ -x "$HOME/scripts/sync-shortcuts" ]; then
     say '🔄' 'sync-shortcuts'
     "$HOME/scripts/sync-shortcuts" || fail 'sync-shortcuts failed'
@@ -385,18 +413,9 @@ record shell ok
 # -----------------------------------------------------------------------------
 
 phase '👀' 'bmoi sync'
-bmoi_cfg="$HOME/.config/bmoi/config.toml"
-if [ -e "$bmoi_cfg" ]; then
-  say '✅' "bmoi config exists: $bmoi_cfg"
-elif [ "$dry" = 1 ]; then
-  say '·' "would write $bmoi_cfg with repo = $dotfiles_dir"
-else
-  mkdir -p "$(dirname "$bmoi_cfg")"
-  printf 'repo = "%s"\n' "$dotfiles_dir" >"$bmoi_cfg"
-  say '✅' "wrote $bmoi_cfg"
-fi
+write_bmoi_config
 if [ "$dry" = 1 ]; then
-  say '·' "would seed the bmoi record with $bmoi_dest --repo $dotfiles_dir"
+  say '·' "would confirm with $bmoi_dest --repo $dotfiles_dir"
 else
   say '🔄' 'seed the bmoi record'
   set +e
@@ -449,6 +468,7 @@ if [ "$dry" = 1 ]; then
 else
   check "login shell is $fish_path" test "$(getent passwd "$(id -un)" | cut -d: -f7)" = "$fish_path"
   check 'fish config applied' test -s "$HOME/.config/fish/config.fish"
+  check 'templates rendered' bash -c '! grep -q "{{" "$HOME/.config/fish/config.fish"'
   check 'aliases generated' test -s "$HOME/.config/fish/key_abbr.fish"
   check 'sync-shortcuts installed' test -x "$HOME/scripts/sync-shortcuts"
   check 'AGENTS.md applied' test -s "$HOME/.codex/AGENTS.md"
@@ -479,9 +499,9 @@ fi
 
 if [ "$json" = 1 ]; then
   jesc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
-  printf '{"ok":true,"user":"%s","home":"%s","shell":"%s","bmoi":"%s","dotfiles":"%s","dry_run":%s,"steps":[' \
+  printf '{"ok":true,"user":"%s","home":"%s","shell":"%s","bmoi":"%s","dotfiles":"%s","dotfiles_url":"%s","dry_run":%s,"steps":[' \
     "$(jesc "$(id -un)")" "$(jesc "$HOME")" "$(jesc "$shell_now")" \
-    "$(jesc "$bmoi_dest")" "$(jesc "$dotfiles_dir")" \
+    "$(jesc "$bmoi_dest")" "$(jesc "$dotfiles_dir")" "$(jesc "$dotfiles_url")" \
     "$([ "$dry" = 1 ] && echo true || echo false)"
   sep=''
   for step in "${steps[@]}"; do

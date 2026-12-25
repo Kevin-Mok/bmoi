@@ -102,9 +102,6 @@ priv fn check_components(rel: str, repo: str, line: u64) -> () fails { Fault } {
         if dot_component(part) {
             fail bad_entry(repo, rel, line, "a dot path component")
         }
-        if part.ends_with(".tmpl") {
-            fail bad_entry(repo, rel, line, "a template suffix; bmoi does not render templates")
-        }
         let (kind, _, _): (Kind, bool, bool) = parse_name(part)
         if kind is Kind.Unsupported {
             fail bad_entry(repo, rel, line, "an unsupported attribute")
@@ -222,9 +219,17 @@ pub fn parse_catalog(text: str, repo: str) -> Vec<Entry> needs { std.sys.Fs } fa
 
 /// The `repo = "..."` setting of a small TOML config file, or `None`.
 pub fn parse_config(text: str) -> Option<str> {
+    let in_table: bool = false
     for raw in std.text.lines(text) {
         let line: str = std.text.trim(raw)
         if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("[") {
+            in_table = true
+            continue
+        }
+        if in_table {
             continue
         }
         let parts: Vec<str> = std.text.split(line, "=")
@@ -243,6 +248,147 @@ pub fn parse_config(text: str) -> Option<str> {
         return Option.Some(value)
     }
     Option.None
+}
+
+priv fn data_bad(path: str, line: u64, what: str) -> Fault {
+    Fault { path: path.clone(), what: line_note(line, what) }
+}
+
+priv fn parse_data_string(raw: str, path: str, line: u64) -> Value fails { Fault } {
+    let quote: u8 = std.text.byte(raw, 0u64)
+    if quote == '\'' {
+        let close: Option<u64> = try {
+            Option.Some(std.text.find(raw[1u64..raw.len].clone(), "'")?)
+        } catch {
+            NotFound { .. } => Option.None,
+        }
+        let .Some(at) = close else {
+            fail data_bad(path, line, "unterminated data string")
+        }
+        let end: u64 = at + 1u64
+        let rest: str = if end < raw.len { std.text.trim(raw[end..raw.len].clone()) } else { "" }
+        if !rest.is_empty() && !rest.starts_with("#") {
+            fail data_bad(path, line, "trailing text after data string")
+        }
+        return Value.Text { text: raw[1u64..end].clone() }
+    }
+    let out: str = ""
+    let i: u64 = 1u64
+    let seg: u64 = 1u64
+    let closed: bool = false
+    while i < raw.len {
+        let c: u8 = std.text.byte(raw, i)
+        if c == '"' {
+            out.push(raw[seg..i].clone())
+            i += 1u64
+            closed = true
+            break
+        }
+        if c == '\\' {
+            out.push(raw[seg..i].clone())
+            i += 1u64
+            if i >= raw.len {
+                fail data_bad(path, line, "unterminated data string")
+            }
+            let e: u8 = std.text.byte(raw, i)
+            if e == '"' {
+                out.push("\"")
+            } else if e == '\\' {
+                out.push("\\")
+            } else if e == 'n' {
+                out.push("\n")
+            } else if e == 't' {
+                out.push("\t")
+            } else if e == 'r' {
+                out.push("\r")
+            } else {
+                fail data_bad(path, line, "unknown escape in data string")
+            }
+            i += 1u64
+            seg = i
+        } else {
+            i += 1u64
+        }
+    }
+    if !closed {
+        fail data_bad(path, line, "unterminated data string")
+    }
+    let rest: str = if i < raw.len { std.text.trim(raw[i..raw.len].clone()) } else { "" }
+    if !rest.is_empty() && !rest.starts_with("#") {
+        fail data_bad(path, line, "trailing text after data string")
+    }
+    Value.Text { text: out }
+}
+
+priv fn parse_data_value(text: str, path: str, line: u64) -> Value fails { Fault } {
+    let raw: str = std.text.trim(text.clone())
+    if raw.is_empty() {
+        fail data_bad(path, line, "missing data value")
+    }
+    let first: u8 = std.text.byte(raw, 0u64)
+    if first == '"' || first == '\'' {
+        return parse_data_string(raw, path, line)?
+    }
+    let cut: Option<u64> = try {
+        Option.Some(std.text.find(raw.clone(), "#")?)
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+    let bare: str = match cut {
+        .Some(at) => std.text.trim(raw[0u64..at].clone()),
+        .None => raw.clone(),
+    }
+    if bare == "true" { return Value.Bool { flag: true } }
+    if bare == "false" { return Value.Bool { flag: false } }
+    if !bare.is_empty() {
+        let i: u64 = if std.text.byte(bare, 0u64) == '-' { 1u64 } else { 0u64 }
+        let digits: u64 = i
+        let n: i64 = 0i64
+        while i < bare.len && std.text.byte(bare, i) >= '0' && std.text.byte(bare, i) <= '9' {
+            let d: i64 = (std.text.byte(bare, i) - '0').to_i64()
+            n = n * 10i64 + d
+            i += 1u64
+        }
+        if i > digits && i == bare.len {
+            let value: i64 = if std.text.byte(bare, 0u64) == '-' { -n } else { n }
+            return Value.Int { n: value }
+        }
+    }
+    fail data_bad(path, line, "data value must be a string, integer or boolean")
+}
+
+/// The `[data]` table of bmoi's config: flat keys mapped to strings, integers and booleans.
+pub fn parse_data(text: str, path: str) -> Map<str, Value> fails { Fault } {
+    let out: Map<str, Value> = Map.new()
+    let in_data: bool = false
+    let n: u64 = 0u64
+    for raw in std.text.lines(text) {
+        n += 1u64
+        let line: str = std.text.trim(raw)
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("[") {
+            let after: str = if line.len > 6u64 { std.text.trim(line[6u64..line.len].clone()) } else { "" }
+            in_data = line.starts_with("[data]") && (line.len == 6u64 || after.is_empty() || after.starts_with("#"))
+            continue
+        }
+        if !in_data {
+            continue
+        }
+        let parts: Vec<str> = std.text.split(line, "=")
+        if parts.len() < 2u64 {
+            fail data_bad(path, n, "data line must be key = value")
+        }
+        let key: str = std.text.trim(parts[0].clone())
+        if key.is_empty() {
+            fail data_bad(path, n, "data line needs a key")
+        }
+        let rest: Vec<str> = parts.slice(1u64, parts.len())
+        let value: Value = parse_data_value(std.text.join(rest, "="), path, n)?
+        out.insert(key, value)
+    }
+    out
 }
 
 /// A quoted value ends at its closing quote; a bare one ends at a `#` comment.
@@ -273,7 +419,7 @@ priv fn unwrap_value(v: str) -> str {
     }
 }
 
-priv fn config_path(home: str) -> str needs { std.sys.Env } {
+pub fn config_path(home: str) -> str needs { std.sys.Env } {
     let base: str = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
     std.path.join(std.path.join(base, "bmoi"), "config.toml")
 }
@@ -294,6 +440,24 @@ pub fn config_repo(home: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } f
         std.Malformed { .. } => fail Fault { path: path.clone(), what: "the bmoi config is not UTF-8 text" },
     }
     parse_config(text)
+}
+
+/// The `[data]` table of `$XDG_CONFIG_HOME/bmoi/config.toml`, or an empty map.
+pub fn config_data(home: str) -> Map<str, Value> needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let path: str = config_path(home)
+    let there: bool = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail Fault { path: path.clone(), what: "cannot inspect the bmoi config" },
+    }
+    if !there { return Map.new() }
+    let text: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail Fault { path: path.clone(), what: "cannot read the bmoi config" },
+        std.Malformed { .. } => fail Fault { path: path.clone(), what: "the bmoi config is not UTF-8 text" },
+    }
+    parse_data(text, path)?
 }
 
 /// `--repo` wins; otherwise the config file answers. Neither set is a clear fault.

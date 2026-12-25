@@ -80,6 +80,26 @@ def test_dry_run_json_parses_and_mutates_nothing():
         assert expected in names
 
 
+def test_default_repo_is_used_with_no_args():
+    proc = run(str(INSTALL), "--dry-run", "--json", "--quiet", timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["dotfiles_url"].endswith("Kevin-Mok/ai-cli-workflow.git")
+
+
+def test_positional_repo_overrides_the_default():
+    repo = "https://github.com/Kevin-Mok/ai-cli-workflow"
+    proc = run(str(INSTALL), repo, "--dry-run", "--json", "--quiet", timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)["dotfiles_url"] == repo
+
+
+def test_two_positional_repos_exit_usage_error():
+    proc = run(str(INSTALL), "https://example.com/one", "https://example.com/two", "--dry-run")
+    assert proc.returncode == 2
+    assert "only one dotfiles repo" in proc.stderr
+
+
 def test_quiet_dry_run_prints_nothing_human():
     proc = run(str(INSTALL), "--dry-run", "--quiet", timeout=60)
     assert proc.returncode == 0, proc.stderr
@@ -117,10 +137,10 @@ def cache_local_inputs() -> tuple[Path, str]:
     digest = hashlib.sha256(tarball.read_bytes()).hexdigest()
 
     bare = CACHE / "linux-config.git"
-    if not (bare / "HEAD").exists():
-        assert DOTFILES.is_dir(), f"set BMOI_E2E_DOTFILES to a linux-config checkout: {DOTFILES}"
-        subprocess.run(["git", "clone", "--bare", "--local", str(DOTFILES), str(bare)],
-                       check=True, capture_output=True, text=True)
+    assert DOTFILES.is_dir(), f"set BMOI_E2E_DOTFILES to a linux-config checkout: {DOTFILES}"
+    shutil.rmtree(bare, ignore_errors=True)
+    subprocess.run(["git", "clone", "--bare", "--local", str(DOTFILES), str(bare)],
+                   check=True, capture_output=True, text=True)
     return tarball, digest
 
 
@@ -179,6 +199,12 @@ def test_install_end_to_end_in_a_temporary_user():
         left = in_box(name, "grep -c /home/example /home/bmoitest/.config/fish/config.fish || true",
                       user="bmoitest").strip()
         assert left == "0", f"placeholder home paths remain: {left}"
+        unrendered = in_box(name, "grep -c '{{' /home/bmoitest/.config/fish/config.fish || true",
+                            user="bmoitest").strip()
+        assert unrendered == "0", f"template markers remain: {unrendered}"
+        in_box(name, "grep -q '^\[data\]' /home/bmoitest/.config/bmoi/config.toml", user="bmoitest")
+        chezmoi = in_box(name, "test -e /home/bmoitest/.local/bin/chezmoi; echo $?", user="bmoitest")
+        assert chezmoi[-2:] == "1\n" or chezmoi.strip().endswith("1"), chezmoi
         source_line = in_box(
             name,
             "grep -nE '^source .*key_abbr\\.fish' /home/bmoitest/.config/fish/config.fish | tail -1",

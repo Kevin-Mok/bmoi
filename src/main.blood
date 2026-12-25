@@ -2,7 +2,7 @@
 namespace bmoi
 
 /// Where one run reads and writes. `run_dir` receives backups.
-priv struct Place { home: str, repo: str, run_dir: str, state_path: str, dry_run: bool }
+priv struct Place { home: str, repo: str, run_dir: str, state_path: str, dry_run: bool, adopt: bool }
 
 priv fn main_fault(e: std.sys.IoError) -> Fault { Fault { path: e.path.clone(), what: "${e.kind}" } }
 
@@ -45,6 +45,7 @@ priv fn why_kept(a: Action, e: Entry, repo: str) -> str {
         .KeepType => "live and repo differ in type; compare with $repo/${e.source}",
         .KeepUnsupported => "its repo name uses an attribute bmoi does not handle: $repo/${e.source}",
         .KeepNoBaseline => "no saved record of its last sync; compare with $repo/${e.source}",
+        .KeepTemplate => "live file is not template source; edit $repo/${e.source} and its data instead",
         _ => "changed while syncing; run bmoi again",
     }
 }
@@ -67,20 +68,42 @@ priv fn tidy_run_dir(dir: str) needs { std.sys.Fs } {
 }
 
 /// The bytes `e` should have live.
-priv fn wanted_bytes(pl: Place, e: Entry, want: Snap) -> Vec<u8> needs { std.sys.Fs } fails { Fault } {
+priv fn wanted_bytes(pl: Place, e: Entry, want: Snap, rendered: Option<str>) -> Vec<u8> needs { std.sys.Fs } fails { Fault } {
     if e.kind is .Link { return std.bytes.of_str(want.hash) }
+    if e.kind is .Template {
+        match rendered {
+            .Some(text) => return std.bytes.of_str(text),
+            .None => fail Fault { path: "${pl.repo}/${e.source}", what: "template was not rendered" },
+        }
+    }
     try { std.sys.Fs.read("${pl.repo}/${e.source}")? } catch { x => fail main_fault(x) }
 }
 
-priv fn act(pl: Place, e: Entry, a: Action, want: Snap, seen: Snapped) -> Outcome
+priv fn act(pl: Place, e: Entry, a: Action, want: Snap, seen: Snapped, rendered: Option<str>) -> Outcome
     needs { std.sys.Fs, std.os.Libc } fails { Fault } {
-    if a is .Import { open_run_dir(pl.run_dir)? }
+    if a is .Import || (a is .WriteLive && pl.adopt) { open_run_dir(pl.run_dir)? }
     match a {
-        .WriteLive => { let b = wanted_bytes(pl, e, want)?; write_live(pl.home, e, b, seen.stamp)? },
+        .WriteLive => {
+            if pl.adopt { backup_live(pl.home.clone(), e.target.clone(), pl.run_dir.clone())? }
+            let b = wanted_bytes(pl, e, want, rendered)?;
+            write_live(pl.home, e, b, seen.stamp)?
+        },
         .FixMode => fix_mode(pl.home, e, seen.stamp)?,
         .Import => import_live(pl.home, pl.repo, e, pl.run_dir, seen.stamp)?,
         _ => Outcome.Kept,
     }
+}
+
+/// A template's rendered hash wins over its raw source bytes, without a stamp cache.
+priv fn source_snap(path: str, e: Entry, rendered: Option<str>, old: Stamp, saved_at: i64) -> Snapped
+    needs { std.sys.Fs } fails { Fault } {
+    if e.kind is .Template {
+        match rendered {
+            .Some(text) => return snap_template(path, text)?,
+            .None => fail Fault { path: path.clone(), what: "template was not rendered" },
+        }
+    }
+    snap_source(path, e.kind, old, saved_at)?
 }
 
 /// The token family the live bytes look like, if any, read without printing them.
@@ -103,19 +126,19 @@ priv fn live_token(pl: Place, e: Entry) -> Option<str> needs { std.sys.Fs } fail
 }
 
 /// Settles one file. Returns its new record, or `None` when it changed underneath us.
-priv fn settle(pl: Place, e: Entry, old: Record, saved_at: i64, mut s: Summary) -> Option<Record>
+priv fn settle(pl: Place, e: Entry, old: Record, saved_at: i64, mut s: Summary, rendered: Option<str>) -> Option<Record>
     needs { std.sys.Fs, std.os.Libc } fails { Fault } {
     let live_path = "${pl.home}/${e.target}"
     let source_path = "${pl.repo}/${e.source}"
-    let src = snap_source(source_path, e.kind, old.source, saved_at)?
+    let src = source_snap(source_path, e, rendered.clone(), old.source, saved_at)?
     let live = snap_live(live_path, old.live, saved_at)?
     if same_file(src.stamp, live.stamp) {
         return .Some(Record { target: e.target.clone(), last: live.snap.hash.clone(), live: live.stamp.clone(), source: src.stamp.clone() })
     }
-    settle_changed(pl, e, old, src, live, mut s)?
+    settle_changed(pl, e, old, src, live, mut s, rendered)?
 }
 
-priv fn settle_changed(pl: Place, e: Entry, old: Record, src: Snapped, live: Snapped, mut s: Summary) -> Option<Record>
+priv fn settle_changed(pl: Place, e: Entry, old: Record, src: Snapped, live: Snapped, mut s: Summary, rendered: Option<str>) -> Option<Record>
     needs { std.sys.Fs, std.os.Libc } fails { Fault } {
     let want: Snap = src.snap.clone()
     // A live link to a file with the wanted bytes is already right. A dead link reads as different.
@@ -134,7 +157,7 @@ priv fn settle_changed(pl: Place, e: Entry, old: Record, src: Snapped, live: Sna
     } else {
         Option.Some(old.last.clone())
     }
-    let a = decide(e, want, now, known)
+    let a = decide(e, want, now, known, pl.adopt)
     let last = match a {
         .Same => if want.len == 0 { old.last.clone() } else { live.snap.hash.clone() },
         _ => old.last.clone(),
@@ -150,18 +173,18 @@ priv fn settle_changed(pl: Place, e: Entry, old: Record, src: Snapped, live: Sna
             .None => {},
         }
     }
-    if a is .KeepType || a is .KeepUnsupported || a is .KeepNoBaseline {
+    if a is .KeepType || a is .KeepUnsupported || a is .KeepNoBaseline || a is .KeepTemplate {
         s.kept.push(Fault { path: e.target.clone(), what: why_kept(a, e, pl.repo) })
         return .Some(rec)
     }
     if pl.dry_run { tally(mut s, a, e.target); return .Some(rec) }
-    match act(pl, e, a, want, live)? {
+    match act(pl, e, a, want, live, rendered.clone())? {
         .Raced => { return .None },
         .Kept => { s.kept.push(Fault { path: e.target.clone(), what: why_kept(a, e, pl.repo) }); return .Some(rec) },
         .Done => {},
     }
     tally(mut s, a, e.target)
-    let src2 = snap_source("${pl.repo}/${e.source}", e.kind, no_stamp(), 0)?
+    let src2 = source_snap("${pl.repo}/${e.source}", e, rendered, no_stamp(), 0)?
     let live2 = snap_live("${pl.home}/${e.target}", no_stamp(), 0)?
     rec.last = live2.snap.hash.clone()
     rec.live = live2.stamp.clone()
@@ -196,7 +219,7 @@ priv fn sources_key(repo: str, entries: Vec<Entry>) -> str {
 pub fn refresh(home: str, state_dir: str, run_dir: str, o: Options, started: i64) -> Summary
     needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { Fault } {
     let s = Summary { imported: [], updated: [], kept: [], failed: [], checked: 0, ns: 0, dry_run: o.dry_run }
-    let pl = Place { home: home.clone(), repo: "", run_dir: run_dir.clone(), state_path: "$state_dir/state.json", dry_run: o.dry_run }
+    let pl = Place { home: home.clone(), repo: "", run_dir: run_dir.clone(), state_path: "$state_dir/state.json", dry_run: o.dry_run, adopt: o.adopt }
     let prior = old_state(pl)?
     let fresh = prior is .None
     let old = prior.unwrap_or(State { version: STATE_VERSION, saved_at: 0, source_dir: "", config_key: "", tree_key: "", entries: [], records: [] })
@@ -210,6 +233,27 @@ pub fn refresh(home: str, state_dir: str, run_dir: str, o: Options, started: i64
     let entries: Vec<Entry> = parse_catalog(text.clone(), pl.repo)?
     let ck = catalog_key(text)
     let tk = sources_key(pl.repo.clone(), entries.clone())
+    // Render every template once per scan. A bad template fails only its own entry.
+    let data: Map<str, Value> = template_data(home.clone(), pl.repo.clone(), config_data(home.clone())?)
+    let rendered_texts: Map<str, str> = Map.new()
+    let template_faults: Map<str, Fault> = Map.new()
+    for e in entries {
+        if e.kind is .Template {
+            try {
+                let source_path: str = "${pl.repo}/${e.source}"
+                let raw: str = try {
+                    std.sys.Fs.read_text(source_path.clone())?
+                } catch {
+                    std.sys.IoError { .. } => fail Fault { path: source_path.clone(), what: "cannot read the template" },
+                    std.Malformed { .. } => fail Fault { path: source_path.clone(), what: "the template is not UTF-8 text" },
+                }
+                let text: str = render_template(raw, data.clone(), source_path)?
+                rendered_texts.insert(e.target.clone(), text)
+            } catch {
+                Fault { path, what } => { template_faults.insert(e.target.clone(), Fault { path: path, what: what }); }
+            }
+        }
+    }
     // Records only describe this repo. A different path, a missing file or a bad file is no
     // baseline at all: differing live files are reported and nothing is written.
     let records: Map<str, Record> = Map.new()
@@ -237,10 +281,25 @@ pub fn refresh(home: str, state_dir: str, run_dir: str, o: Options, started: i64
         }
         s.checked += 1
         let before = was.unwrap_or(Record { target: e.target.clone(), last: "", live: no_stamp(), source: no_stamp() })
+        if e.kind is .Template {
+            match template_faults.lookup(e.target.clone()) {
+                .Some(f) => {
+                    s.failed.push(f)
+                    next.push(before.clone())
+                    continue
+                },
+                .None => {},
+            }
+        }
+        let rendered: Option<str> = if e.kind is .Template {
+            rendered_texts.lookup(e.target.clone())
+        } else {
+            Option.None
+        };
         try {
             // One more look at a file that changed underneath us, then it is left for the next run.
-            let done = settle(pl, e, before, old.saved_at, mut s)?
-            if done is .None { done = settle(pl, e, before, 0, mut s)? }
+            let done = settle(pl, e, before, old.saved_at, mut s, rendered.clone())?
+            if done is .None { done = settle(pl, e, before, 0, mut s, rendered.clone())? }
             if done is .Some(rec) { next.push(rec) }
             else {
                 s.kept.push(Fault { path: e.target.clone(), what: why_kept(.Same, e, pl.repo) })

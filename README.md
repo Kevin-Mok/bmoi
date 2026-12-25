@@ -9,11 +9,17 @@ Blood is pre-alpha and this is a young personal tool. Keep your dotfiles in Git.
 ## Use
 
 ```sh
+bmoi --adopt --repo ~/linux-config    # bootstrap: adopt differing live files
 bmoi --repo ~/linux-config            # sync that folder with ~
 bmoi --repo ~/linux-config --dry-run  # show what would change
 bmoi --repo ~/linux-config ~/.bashrc  # sync one file or folder
 bmoi                                  # use the repo from the config file
 ```
+
+`--adopt` is for the first run on a machine. It writes a differing live file
+even when bmoi has no saved record for it, after copying the old live file into
+the backup folder. Without it, a differing file with no record is left alone
+and reported.
 
 | Exit code | Meaning |
 |---|---|
@@ -28,9 +34,10 @@ State and backups are in `~/.local/state/bmoi/`.
 
 One opinionated command bootstraps a fresh Ubuntu machine with this tool and the
 `linux-config` dotfiles: apt dependencies, the Blood toolchain, a `bmoi` build,
-`chezmoi apply`, fish as the login shell, generated aliases and a seeded sync
-record. It overwrites live files, so it is meant for a fresh machine or your own
-setup.
+the bmoi config, `bmoi --adopt --repo ~/linux-config`, fish as the login shell
+and generated aliases. It overwrites live files after backing them up, so it is
+meant for a fresh machine or your own setup. `chezmoi` is not needed in the
+bootstrap path.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Kevin-Mok/bmoi/main/scripts/install | bash
@@ -38,9 +45,9 @@ curl -fsSL https://raw.githubusercontent.com/Kevin-Mok/bmoi/main/scripts/install
 
 `scripts/install --dry-run` prints the plan. `--yes` uses passwordless sudo;
 `--no-ai`, `--no-services`, `--no-shell` and `--no-dotfiles` skip phases.
-[docs/cli-setup.md](docs/cli-setup.md) records what the setup is, why chezmoi
-runs first, and the manual steps that remain (sudo password once, log out for
-the new login shell, credentials).
+[docs/cli-setup.md](docs/cli-setup.md) records what the setup is and the manual
+steps that remain (sudo password once, log out for the new login shell,
+credentials).
 
 ## Watch
 
@@ -58,15 +65,29 @@ repo.
 
 ## Where the dotfiles are
 
-`--repo DIR` wins. Without it, bmoi reads one setting from
+`--repo DIR` wins. Without it, bmoi reads
 `$XDG_CONFIG_HOME/bmoi/config.toml` (`~/.config/bmoi/config.toml` when unset):
 
 ```toml
 repo = "~/linux-config"
+
+[data]
+hostname = "nzxt"
+gui = true
+ext_kb = false
+count = 7
 ```
 
-With neither set it stops with a message naming both. `~` is expanded and a
+With no repo set it stops with a message naming both. `~` is expanded and a
 relative path is resolved from the working folder.
+
+The `[data]` table feeds templates. Values are strings, integers or booleans.
+Flat keys are read as `.key`; a nested lookup such as `.a.b` reads the flat key
+`"a.b"`. Built-ins are `.chezmoi.homeDir` (`$HOME`), `.chezmoi.sourceDir` (the
+repo path), `.chezmoi.os` (`linux`), `.chezmoi.username` (`$USER`, falling back
+to data key `user`) and `.chezmoi.hostname` (the kernel hostname, falling back
+to `$HOSTNAME` and then data key `hostname`). Malformed data fails the run with
+the config path and line.
 
 ## What syncs: `sync-paths`
 
@@ -99,15 +120,30 @@ The list is refused, naming the file and line, when an entry:
 - carries an attribute bmoi does not handle (`encrypted_`, `readonly_`,
   `run_`, `external_`, `remove_`, `modify_`, `create_`, `exact_`, `empty_`,
   `.literal`, and the rest);
-- ends in `.tmpl`, or names a link template. bmoi does not render templates.
+- names a link template (`symlink_*.tmpl`); template sources are plain files only.
+
+A `.tmpl` source is rendered before syncing. Its rendered bytes are what bmoi
+compares and writes, and the template source stays in the repo. Templates
+support literal text, `{{ expr }}`, `{{ if expr }}`, `{{ else if expr }}`,
+`{{ else }}` and `{{ end }}`, plus `.key` / `.a.b` variables, double-quoted
+strings (`\"`, `\\`, `\n`), `eq`, `and`, `or`, `not` and parentheses. There
+are no trim markers, pipes or includes. A missing key or malformed template
+fails that one file with a fault naming the source file; the rest of the run
+continues.
+
+Templates never import. If the live file differs from the recorded render, it
+is left alone and reported (`live file is not template source`); edit the
+template or the config data instead. Rendering happens once per scan, so a data
+edit re-renders live files and is noticed by `bmoi watch`.
 
 ## File names
 
 Names follow [chezmoi](https://github.com/twpayne/chezmoi)'s scheme: `dot_bashrc`
 is `~/.bashrc`, and the prefixes `private_`, `executable_` and `symlink_` mean
-what they do there. `symlink_` sources hold the link text on their first line.
-`literal_` ends attribute parsing, as in chezmoi. Attributes on a folder name
-apply to that folder, and attributes on the leaf name apply to the file.
+what they do there. `.tmpl` marks a template. `symlink_` sources hold the link
+text on their first line. `literal_` ends attribute parsing, as in chezmoi.
+Attributes on a folder name apply to that folder, and attributes on the leaf
+name apply to the file.
 
 ## No baseline means no guess
 
@@ -119,17 +155,20 @@ knows which side changed:
 - live differs from its record: the live edit wins and is copied into the repo;
 - there is no record (first run, a deleted or corrupt state file, or a different
   repo): a live file that differs from the repo is **left alone and reported**,
-  including an empty one, and nothing is written.
+  including an empty one, and nothing is written — unless `--adopt` is set, in
+  which case the old live file is backed up and the repo version is written.
 
 The last rule is deliberate. Without a record, writing the live file would
-overwrite an edit, and writing the repo would invent one. A retry does not
-invent a baseline either; the file keeps being reported until you compare the
-two copies and choose. A state file from the previous build still loads.
+overwrite an edit, and writing the repo would invent one. `--adopt` is the
+explicit opt-in for the first copy. A retry does not invent a baseline either;
+the file keeps being reported until you compare the two copies and choose. A
+state file from the previous build still loads.
 
 ## What it does not do
 
 - Delete files, in either place.
-- Render templates, decrypt files, or fetch anything.
+- Decrypt files or fetch anything.
+- Run `chezmoi`, `git` or any other program at sync time.
 - Commit or push.
 
 ## Build

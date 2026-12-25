@@ -67,12 +67,14 @@ priv fn watch_stamp(path: str) -> Stamp needs { std.sys.Fs } fails { Fault } {
 
 /// Two stamps per entry: the repo source, then the live target. A missing live path is a
 /// distinct stamp (inode zero), so creating it counts as a change.
-pub fn watch_stamps(repo: str, home: str, entries: Vec<Entry>) -> Vec<Stamp> needs { std.sys.Fs } fails { Fault } {
-    let out: Vec<Stamp> = Vec.with_capacity(entries.len() * 2u64)
+pub fn watch_stamps(repo: str, home: str, entries: Vec<Entry>) -> Vec<Stamp> needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let out: Vec<Stamp> = Vec.with_capacity(entries.len() * 2u64 + 2u64)
     for e in entries {
         out.push(watch_stamp(std.path.join(repo.clone(), e.source))?)
         out.push(watch_stamp(std.path.join(home, e.target))?)
     }
+    // The bmoi config's own stamp rides here so a template data edit triggers a re-render.
+    out.push(watch_stamp(config_path(home.clone()))?)
     // The catalog's own stamp rides in the same comparison, so a reload costs one lstat.
     out.push(watch_stamp(std.path.join(repo.clone(), "sync-paths"))?)
     out
@@ -135,6 +137,7 @@ pub fn watch_loop(home: str, state_dir: str, o: Options) -> u8
     let repo: str = repo_of(o.repo.clone(), home)?
     let entries: Vec<Entry> = load_catalog(repo.clone())?
     let plain_flag: bool = o.plain
+    let adopt_flag: bool = o.adopt
     let watch: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term]
     let w: std.sys.SignalWatcher = std.sys.Signals.open(watch)?
     defer { std.sys.Signals.close(move w) ?? () }
@@ -182,7 +185,7 @@ pub fn watch_loop(home: str, state_dir: str, o: Options) -> u8
                 let attempts: u64 = 0u64
                 let done: bool = false
                 while attempts < 50u64 && !done {
-                    match sync_locked(home.clone(), state_dir.clone(), run_dir.clone(), Options { dry_run: false, plain: plain_flag, help: false, paths: [], repo: repo.clone(), watch: false }, wall)? {
+                    match sync_locked(home.clone(), state_dir.clone(), run_dir.clone(), Options { dry_run: false, plain: plain_flag, help: false, paths: [], repo: repo.clone(), watch: false, adopt: adopt_flag }, wall)? {
                         .Some(summary) => {
                             done = true
                             if changed(summary.clone()) || !summary.kept.is_empty() || !summary.failed.is_empty() {

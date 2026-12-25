@@ -1,0 +1,495 @@
+/// A small Go-template subset for `.tmpl` sources: text, variables, `if`/`else if`/`else`/`end`,
+/// `eq`, `and`, `or`, `not`, parentheses, and double-quoted strings.
+namespace bmoi
+
+/// One value from the config `[data]` table or a built-in.
+@derive(std.Eq, std.Show)
+pub enum Value {
+    Text { text: str },
+    Int { n: i64 },
+    Bool { flag: bool },
+}
+
+/// One compiled expression operation in reverse Polish order.
+priv enum Op {
+    Text { text: str },
+    Var { key: str },
+    Int { n: i64 },
+    Bool { flag: bool },
+    Eq,
+    And,
+    Or,
+    Not,
+}
+
+/// One open `if` branch while scanning a template.
+@derive(Copy)
+priv struct Frame {
+    parent_active: bool,
+    active: bool,
+    taken: bool,
+    else_seen: bool,
+}
+
+/// A cursor over one action's expression text.
+priv struct ExprParser {
+    text: str,
+    pos: u64,
+    source: str,
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || is_digit(b)
+}
+
+priv fn is_key_char(b: u8) -> bool {
+    is_ident_char(b) || b == '.' || b == '-' || b == '/'
+}
+
+/// Splits the first whitespace-delimited word from the rest of an action.
+priv fn split_word(s: str) -> (str, str) {
+    let i: u64 = 0u64
+    while i < s.len {
+        if is_space_byte(std.text.byte(s, i)) {
+            let word: str = s[0u64..i].clone()
+            let rest: str = std.text.trim(s[i..s.len].clone())
+            return (word, rest)
+        }
+        i += 1u64
+    }
+    (s.clone(), "")
+}
+
+/// Finds the closing `}}` of an action, ignoring braces inside double-quoted strings.
+priv fn action_end(text: str, from: u64) -> Option<u64> {
+    let i: u64 = from
+    let in_string: bool = false
+    let escaped: bool = false
+    while i + 1u64 < text.len {
+        let c: u8 = std.text.byte(text, i)
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                in_string = false
+            }
+        } else if c == '"' {
+            in_string = true
+        } else if c == '}' && std.text.byte(text, i + 1u64) == '}' {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn active_now(stack: Vec<Frame>) -> bool {
+    if stack.is_empty() { return true }
+    stack[stack.len() - 1u64].active
+}
+
+priv fn skip_ws(mut p: ExprParser) {
+    while p.pos < p.text.len && is_space_byte(std.text.byte(p.text, p.pos)) {
+        p.pos += 1u64
+    }
+}
+
+priv fn parse_string(mut p: ExprParser) -> str fails { Fault } {
+    // p.pos is at the opening quote.
+    p.pos += 1u64
+    let out: str = ""
+    let seg: u64 = p.pos
+    while p.pos < p.text.len {
+        let c: u8 = std.text.byte(p.text, p.pos)
+        if c == '"' {
+            out.push(p.text[seg..p.pos].clone())
+            p.pos += 1u64
+            return out
+        }
+        if c == '\\' {
+            out.push(p.text[seg..p.pos].clone())
+            p.pos += 1u64
+            if p.pos >= p.text.len {
+                fail Fault { path: p.source.clone(), what: "unterminated string in template expression" }
+            }
+            let e: u8 = std.text.byte(p.text, p.pos)
+            if e == '"' {
+                out.push("\"")
+            } else if e == '\\' {
+                out.push("\\")
+            } else if e == 'n' {
+                out.push("\n")
+            } else if e == 't' {
+                out.push("\t")
+            } else if e == 'r' {
+                out.push("\r")
+            } else {
+                fail Fault { path: p.source.clone(), what: "unknown escape in template string" }
+            }
+            p.pos += 1u64
+            seg = p.pos
+        } else {
+            p.pos += 1u64
+        }
+    }
+    fail Fault { path: p.source.clone(), what: "unterminated string in template expression" }
+}
+
+priv fn parse_var(mut p: ExprParser) -> str fails { Fault } {
+    // p.pos is at the leading dot.
+    p.pos += 1u64
+    let start: u64 = p.pos
+    while p.pos < p.text.len && is_key_char(std.text.byte(p.text, p.pos)) {
+        p.pos += 1u64
+    }
+    if p.pos == start {
+        fail Fault { path: p.source.clone(), what: "empty template key" }
+    }
+    p.text[start..p.pos].clone()
+}
+
+priv fn parse_ident(mut p: ExprParser) -> str {
+    let start: u64 = p.pos
+    while p.pos < p.text.len && is_ident_char(std.text.byte(p.text, p.pos)) {
+        p.pos += 1u64
+    }
+    p.text[start..p.pos].clone()
+}
+
+priv fn parse_int(mut p: ExprParser) -> i64 fails { Fault } {
+    let negative: bool = false
+    if std.text.byte(p.text, p.pos) == '-' {
+        negative = true
+        p.pos += 1u64
+    }
+    let start: u64 = p.pos
+    let n: i64 = 0i64
+    while p.pos < p.text.len && is_digit(std.text.byte(p.text, p.pos)) {
+        let d: i64 = (std.text.byte(p.text, p.pos) - '0').to_i64()
+        n = n * 10i64 + d
+        p.pos += 1u64
+    }
+    if p.pos == start {
+        fail Fault { path: p.source.clone(), what: "invalid number in template expression" }
+    }
+    if negative { -n } else { n }
+}
+
+priv fn parse_expr(mut p: ExprParser, mut ops: Vec<Op>) -> () fails { Fault } {
+    skip_ws(mut p)
+    if p.pos >= p.text.len {
+        fail Fault { path: p.source.clone(), what: "empty template expression" }
+    }
+    let c: u8 = std.text.byte(p.text, p.pos)
+    if c == '(' {
+        p.pos += 1u64
+        parse_expr(mut p, mut ops)?
+        skip_ws(mut p)
+        if p.pos >= p.text.len || std.text.byte(p.text, p.pos) != ')' {
+            fail Fault { path: p.source.clone(), what: "missing ) in template expression" }
+        }
+        p.pos += 1u64
+    } else if c == '"' {
+        let text: str = parse_string(mut p)?
+        ops.push(Op.Text { text: text })
+    } else if c == '.' {
+        let key: str = parse_var(mut p)?
+        ops.push(Op.Var { key: key })
+    } else if c == '-' || is_digit(c) {
+        let n: i64 = parse_int(mut p)?
+        ops.push(Op.Int { n: n })
+    } else if is_ident_start(c) {
+        let word: str = parse_ident(mut p)
+        if word == "eq" {
+            parse_expr(mut p, mut ops)?
+            parse_expr(mut p, mut ops)?
+            ops.push(Op.Eq)
+        } else if word == "and" {
+            parse_expr(mut p, mut ops)?
+            parse_expr(mut p, mut ops)?
+            ops.push(Op.And)
+        } else if word == "or" {
+            parse_expr(mut p, mut ops)?
+            parse_expr(mut p, mut ops)?
+            ops.push(Op.Or)
+        } else if word == "not" {
+            parse_expr(mut p, mut ops)?
+            ops.push(Op.Not)
+        } else if word == "true" {
+            ops.push(Op.Bool { flag: true })
+        } else if word == "false" {
+            ops.push(Op.Bool { flag: false })
+        } else {
+            let what: str = "unknown template function "
+            what.push(word)
+            fail Fault { path: p.source.clone(), what: what }
+        }
+    } else {
+        fail Fault { path: p.source.clone(), what: "unexpected character in template expression" }
+    }
+}
+
+priv fn parse_expression(text: str, source: str) -> Vec<Op> fails { Fault } {
+    let p: ExprParser = ExprParser { text: text.clone(), pos: 0u64, source: source.clone() }
+    let ops: Vec<Op> = []
+    parse_expr(mut p, mut ops)?
+    skip_ws(mut p)
+    if p.pos != p.text.len {
+        fail Fault { path: source.clone(), what: "unexpected text after template expression" }
+    }
+    ops
+}
+
+priv fn pop_value(mut stack: Vec<Value>, source: str) -> Value fails { Fault } {
+    stack.pop() catch {
+        NotFound { .. } => fail Fault { path: source.clone(), what: "malformed template expression" },
+    }
+}
+
+priv fn value_bool(v: Value, source: str) -> bool fails { Fault } {
+    match v {
+        .Bool { flag } => flag,
+        _ => fail Fault { path: source.clone(), what: "template condition is not a boolean" },
+    }
+}
+
+priv fn render_value(v: Value) -> str {
+    match v {
+        .Text { text } => text.clone(),
+        .Int { n } => {
+            let s: str = ""
+            s.push_i64(n)
+            s
+        },
+        .Bool { flag } => if flag { "true" } else { "false" },
+    }
+}
+
+priv fn eval_ops(ops: Vec<Op>, data: Map<str, Value>, source: str) -> Value fails { Fault } {
+    let stack: Vec<Value> = []
+    for op in ops {
+        match op {
+            .Text { text } => stack.push(Value.Text { text: text.clone() }),
+            .Var { key } => {
+                match data.lookup(key.clone()) {
+                    .Some(v) => stack.push(v),
+                    .None => {
+                        let what: str = "unknown template key ."
+                        what.push(key.clone())
+                        fail Fault { path: source.clone(), what: what }
+                    },
+                }
+            },
+            .Int { n } => stack.push(Value.Int { n: n }),
+            .Bool { flag } => stack.push(Value.Bool { flag: flag }),
+            .Not => {
+                let a: Value = pop_value(mut stack, source.clone())?
+                let flag: bool = value_bool(a, source.clone())?
+                stack.push(Value.Bool { flag: !flag })
+            },
+            .Eq => {
+                let b: Value = pop_value(mut stack, source.clone())?
+                let a: Value = pop_value(mut stack, source.clone())?
+                stack.push(Value.Bool { flag: a == b })
+            },
+            .And => {
+                let b: Value = pop_value(mut stack, source.clone())?
+                let a: Value = pop_value(mut stack, source.clone())?
+                let bf: bool = value_bool(b, source.clone())?
+                let af: bool = value_bool(a, source.clone())?
+                stack.push(Value.Bool { flag: af && bf })
+            },
+            .Or => {
+                let b: Value = pop_value(mut stack, source.clone())?
+                let a: Value = pop_value(mut stack, source.clone())?
+                let bf: bool = value_bool(b, source.clone())?
+                let af: bool = value_bool(a, source.clone())?
+                stack.push(Value.Bool { flag: af || bf })
+            },
+        }
+    }
+    if stack.len() != 1u64 {
+        fail Fault { path: source.clone(), what: "malformed template expression" }
+    }
+    pop_value(mut stack, source)?
+}
+
+priv fn eval_condition(text: str, data: Map<str, Value>, source: str) -> bool fails { Fault } {
+    let ops: Vec<Op> = parse_expression(text, source.clone())?
+    let v: Value = eval_ops(ops, data, source.clone())?
+    value_bool(v, source)?
+}
+
+/// Renders one template. Whitespace outside actions is copied byte for byte.
+pub fn render_template(text: str, data: Map<str, Value>, source: str) -> str fails { Fault } {
+    let out: str = ""
+    let pos: u64 = 0u64
+    let stack: Vec<Frame> = []
+    while pos < text.len {
+        let open: Option<u64> = try {
+            Option.Some(std.text.find_from(text, "{{", pos)?)
+        } catch {
+            NotFound { .. } => Option.None,
+        }
+        let .Some(at) = open else {
+            out.push(text[pos..text.len].clone())
+            pos = text.len
+            break
+        }
+        let active: bool = active_now(stack)
+        if active && at > pos {
+            out.push(text[pos..at].clone())
+        }
+        let close: Option<u64> = action_end(text, at + 2u64)
+        let .Some(end) = close else {
+            fail Fault { path: source.clone(), what: "unterminated template action" }
+        }
+        let content: str = std.text.trim(text[at + 2u64..end].clone())
+        let (word, rest): (str, str) = split_word(content.clone())
+        if word == "end" {
+            if !rest.is_empty() {
+                fail Fault { path: source.clone(), what: "unexpected text after end" }
+            }
+            let popped: Frame = stack.pop() catch {
+                NotFound { .. } => fail Fault { path: source.clone(), what: "dangling end in template" },
+            }
+            let _ = popped
+        } else if word == "else" {
+            if rest.is_empty() {
+                let f: Frame = stack.pop() catch {
+                    NotFound { .. } => fail Fault { path: source.clone(), what: "dangling else in template" },
+                }
+                if f.else_seen {
+                    fail Fault { path: source.clone(), what: "duplicate else in template" }
+                }
+                let now_active: bool = f.parent_active && !f.taken
+                stack.push(Frame {
+                    parent_active: f.parent_active,
+                    active: now_active,
+                    taken: f.taken || now_active,
+                    else_seen: true,
+                })
+            } else {
+                let (w2, rest2): (str, str) = split_word(rest)
+                if w2 != "if" {
+                    fail Fault { path: source.clone(), what: "unexpected else action in template" }
+                }
+                let f: Frame = stack.pop() catch {
+                    NotFound { .. } => fail Fault { path: source.clone(), what: "dangling else in template" },
+                }
+                if f.else_seen {
+                    fail Fault { path: source.clone(), what: "else if after else in template" }
+                }
+                let ops: Vec<Op> = parse_expression(rest2, source.clone())?
+                let cond: bool = if f.parent_active && !f.taken {
+                    let v: Value = eval_ops(ops, data, source.clone())?
+                    value_bool(v, source.clone())?
+                } else {
+                    false
+                }
+                let now_active: bool = f.parent_active && !f.taken && cond
+                stack.push(Frame {
+                    parent_active: f.parent_active,
+                    active: now_active,
+                    taken: f.taken || now_active,
+                    else_seen: false,
+                })
+            }
+        } else if word == "if" {
+            let parent: bool = active
+            let ops: Vec<Op> = parse_expression(rest, source.clone())?
+            let cond: bool = if parent {
+                let v: Value = eval_ops(ops, data, source.clone())?
+                value_bool(v, source.clone())?
+            } else {
+                false
+            }
+            stack.push(Frame {
+                parent_active: parent,
+                active: parent && cond,
+                taken: parent && cond,
+                else_seen: false,
+            })
+        } else {
+            let ops: Vec<Op> = parse_expression(content, source.clone())?
+            if active {
+                let v: Value = eval_ops(ops, data, source.clone())?
+                out.push(render_value(v))
+            }
+        }
+        pos = end + 2u64
+    }
+    if !stack.is_empty() {
+        fail Fault { path: source.clone(), what: "unterminated if in template" }
+    }
+    out
+}
+
+/// Adds the built-in `chezmoi.*` keys to the config `[data]` map.
+priv fn config_text(config: Map<str, Value>, key: str) -> Option<str> {
+    match config.lookup(key) {
+        .Some(v) => match v { .Text { text } => Option.Some(text), _ => Option.None },
+        .None => Option.None,
+    }
+}
+
+priv fn non_empty(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(v) => if v.len > 0u64 { Option.Some(v.clone()) } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+/// The machine hostname chezmoi's built-in would report: the kernel value first, then the
+/// environment, then the config data key, so a data table naming a host cannot change it.
+priv fn host_name(config: Map<str, Value>) -> str needs { std.sys.Env, std.sys.Fs } {
+    let kernel: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text("/proc/sys/kernel/hostname")?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    let trimmed: Option<str> = match kernel {
+        .Some(text) => Option.Some(std.text.trim(text)),
+        .None => Option.None,
+    }
+    match non_empty(trimmed) {
+        .Some(value) => value,
+        .None => match non_empty(std.sys.Env.var_non_empty("HOSTNAME")) {
+            .Some(value) => value,
+            .None => config_text(config, "hostname") ?? "",
+        },
+    }
+}
+
+pub fn template_data(home: str, repo: str, config: Map<str, Value>) -> Map<str, Value> needs { std.sys.Env, std.sys.Fs } {
+    let out: Map<str, Value> = Map.new()
+    for pair in config.entries() {
+        out.insert(pair.0.clone(), pair.1.clone())
+    }
+    let user: str = match std.sys.Env.var_non_empty("USER") {
+        .Some(value) => value,
+        .None => config_text(config.clone(), "user") ?? "",
+    }
+    let host: str = host_name(config.clone())
+    out.insert("chezmoi.homeDir", Value.Text { text: home.clone() })
+    out.insert("chezmoi.sourceDir", Value.Text { text: repo.clone() })
+    out.insert("chezmoi.os", Value.Text { text: "linux" })
+    out.insert("chezmoi.username", Value.Text { text: user })
+    out.insert("chezmoi.hostname", Value.Text { text: host })
+    out
+}

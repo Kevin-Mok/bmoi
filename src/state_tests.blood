@@ -96,7 +96,7 @@ test "a state from the previous build still supplies its records" {
         // The live file still holds the recorded bytes, so the repo change wins.
         let want = Snap { live: .File, hash: "repo-hash", len: 5u64, mode: 0o644u32 }
         let live = Snap { live: .File, hash: rec.last.clone(), len: 5u64, mode: 0o644u32 }
-        let a: Action = decide(e, want, live, Option.Some(rec.last.clone()))
+        let a: Action = decide(e, want, live, Option.Some(rec.last.clone()), false)
         assert a == .WriteLive
         assert !(a is .KeepNoBaseline)
     }
