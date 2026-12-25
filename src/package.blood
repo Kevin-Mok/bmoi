@@ -1,0 +1,9 @@
+/// `bmoi`: keeps a repo of dotfiles and the live files in step.
+Package {
+    name: "bmoi"
+    version: "0.1.0"
+    src: "."
+    entry: "bmoi.main"
+    toolchain: "0.0.22"
+    ffi: Ffi {}
+}

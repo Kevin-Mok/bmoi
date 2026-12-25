@@ -1,0 +1,179 @@
+/// The only calls to chezmoi: where the repo is, what is managed, and rendered templates.
+namespace bmoi
+
+/// Changes when chezmoi's config file changes.
+pub fn config_key(home: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let base: str = match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(value) => value,
+        .None => std.path.join(home, ".config"),
+    }
+    let dir: str = std.path.join(base, "chezmoi")
+    let key: str = dir.clone()
+    let names: [str; 4] = ["chezmoi.toml", "chezmoi.yaml", "chezmoi.yml", "chezmoi.json"]
+    for name in names {
+        let path: str = std.path.join(dir, name)
+        key.push("|")
+        key.push(name)
+        key.push("=")
+        let present: bool = try {
+            std.sys.Fs.exists(path)?
+        } catch {
+            std.sys.IoError { .. } => fail Fault { path: path.clone(), what: "cannot inspect chezmoi config" },
+        }
+        if present {
+            let bytes: Vec<u8> = try {
+                std.sys.Fs.read(path)?
+            } catch {
+                std.sys.IoError { .. } => fail Fault { path: path.clone(), what: "cannot read chezmoi config" },
+            }
+            std.enc.push_hex(mut key, std.crypto.sha256(bytes), 32u64)
+        } else {
+            key.push("missing")
+        }
+    }
+    key
+}
+
+pub fn source_dir(home: str) -> str needs { std.sys.Process } fails { Fault } {
+    let cmd: std.sys.Command = std.sys.command("chezmoi")
+    std.sys.arg(mut cmd, "source-path")
+    std.sys.in_dir(mut cmd, home)
+    let out: std.sys.Output = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => fail Fault { path: "chezmoi", what: note("source-path", output.status) },
+        std.sys.IoError { .. } => fail Fault { path: "chezmoi", what: "chezmoi source-path could not start" },
+    }
+    out.stdout.trim()
+}
+
+/// Parses `chezmoi managed --path-style all --format json`. `repo` is the absolute source directory.
+pub fn parse_managed(json: str, repo: str) -> Vec<Entry> fails { Fault } {
+    let out: Vec<Entry> = Vec.new()
+    if json.trim().is_empty() { return out }
+    let cursor: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(json))
+    let kind: std.json.Kind = try {
+        cursor.kind()?
+    } catch {
+        std.json.Bad { .. } => fail Fault { path: repo.clone(), what: "managed json is invalid" },
+    }
+    if !(kind is .Object) {
+        fail Fault { path: repo.clone(), what: "managed json is not an object" }
+    }
+    let walked: bool = try {
+        loop {
+            let next: Option<std.json.Field> = cursor.next_field()?
+            if next is .None { break true }
+            if next is .Some(field) {
+                let target: str = field.key_str()?
+                let relative: Option<str> = field.value.opt_str("sourceRelative")?
+                let absolute: Option<str> = field.value.opt_str("sourceAbsolute")?
+                let prefix: str = repo_prefix(repo)
+                if absolute is .Some(path) && !path.starts_with(prefix) {
+                    fail Fault { path: target.clone(), what: "source is outside the repo" }
+                }
+                match relative {
+                    .None => fail Fault { path: target.clone(), what: "entry has no source" },
+                    .Some(source) => {
+                        let parts: Vec<str> = source.split("/")
+                        let (kind, exec, owner_only) = parse_name(parts[parts.len() - 1])
+                        out.push(Entry { target: target, source: source, kind: kind, exec: exec, owner_only: owner_only })
+                    },
+                }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail Fault { path: repo.clone(), what: "managed json is invalid" },
+        Fault { path, what } => fail Fault { path: path, what: what },
+    }
+    let _ = walked
+    out
+}
+
+pub fn managed(home: str, repo: str) -> Vec<Entry> needs { std.sys.Process } fails { Fault } {
+    let cmd: std.sys.Command = std.sys.command("chezmoi")
+    std.sys.arg(mut cmd, "managed")
+    std.sys.arg(mut cmd, "--include")
+    std.sys.arg(mut cmd, "files,symlinks")
+    std.sys.arg(mut cmd, "--path-style")
+    std.sys.arg(mut cmd, "all")
+    std.sys.arg(mut cmd, "--format")
+    std.sys.arg(mut cmd, "json")
+    std.sys.in_dir(mut cmd, home)
+    let out: std.sys.Output = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => fail Fault { path: "chezmoi", what: note("managed", output.status) },
+        std.sys.IoError { .. } => fail Fault { path: "chezmoi", what: "chezmoi managed could not start" },
+    }
+    parse_managed(out.stdout, repo)?
+}
+
+/// Rendered bytes for each target, in order.
+pub fn render(home: str, targets: Vec<str>) -> Vec<Vec<u8>> needs { std.sys.Process } fails { Fault } {
+    let out: Vec<Vec<u8>> = Vec.new()
+    if targets.is_empty() { return out }
+    let cmds: Vec<std.sys.Command> = Vec.with_capacity(targets.len())
+    for target in targets {
+        let cmd: std.sys.Command = std.sys.command("chezmoi")
+        std.sys.arg(mut cmd, "cat")
+        std.sys.arg(mut cmd, target)
+        std.sys.in_dir(mut cmd, home)
+        cmds.push(move cmd)
+    }
+    // The machine window renders eight at once; a test layer that cannot spawn runs them in order.
+    let outputs: Vec<std.sys.Output> = if std.sys.allows_native_spawn() {
+        try {
+            std.sys.run_batch(cmds, 8u64)?
+        } catch {
+            std.sys.IoError { .. } => fail Fault { path: "chezmoi", what: "chezmoi cat could not start" },
+        }
+    } else {
+        let sequential: Vec<std.sys.Output> = Vec.with_capacity(cmds.len())
+        for cmd in cmds {
+            let got: std.sys.Output = try {
+                std.sys.Process.run_status(cmd)?
+            } catch {
+                std.sys.IoError { .. } => fail Fault { path: "chezmoi", what: "chezmoi cat could not start" },
+            }
+            sequential.push(got)
+        }
+        sequential
+    }
+    for i in 0u64..outputs.len() {
+        let status: std.sys.Exit = match outputs.get_view(i) {
+            .Some(view) => view.status,
+            .None => std.sys.Exit.Unknown,
+        }
+        match status {
+            std.sys.Exit.Code { code } => if code != 0u8 {
+                fail Fault { path: targets[i].clone(), what: note("cat", status) }
+            },
+            other => fail Fault { path: targets[i].clone(), what: note("cat", other) },
+        }
+        let body: str = match outputs.get_view(i) {
+            .Some(view) => view.stdout.clone(),
+            .None => "",
+        }
+        out.push(std.bytes.of_str(body))
+    }
+    out
+}
+
+/// "chezmoi VERB exited code(2)": the status only, never the child's own text.
+priv fn note(verb: str, status: std.sys.Exit) -> str {
+    let line: str = "chezmoi "
+    line.push(verb)
+    line.push(" exited ")
+    line.push(std.text.show(status))
+    line
+}
+
+/// `repo` with a trailing separator, so a sibling like `/repo-old` is not taken for a child.
+priv fn repo_prefix(repo: str) -> str {
+    let prefix: str = repo.clone()
+    if !repo.ends_with("/") {
+        prefix.push("/")
+    }
+    prefix
+}

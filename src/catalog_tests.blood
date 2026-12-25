@@ -1,0 +1,270 @@
+/// Tests for `catalog`: chezmoi's JSON, source directory, rendered bytes and the config key.
+namespace bmoi
+
+priv fn text_of(bytes: [u8]) -> str {
+    std.text.from_utf8_slice(bytes) ?? "<not utf8>"
+}
+
+test "parse_managed maps a chezmoi target to its repo source" {
+    let json: str = "{\".a\": {\"absolute\": \"/home/u/.a\", \"sourceAbsolute\": \"/repo/dot_a\", \"sourceRelative\": \"dot_a\"}}"
+    let entries: Vec<Entry> = parse_managed(json, "/repo")?
+    assert entries.len() == 1u64
+    assert entries[0].target == ".a"
+    assert entries[0].source == "dot_a"
+    assert entries[0].kind is .File
+    assert !entries[0].exec
+}
+
+test "parse_managed keeps chezmoi's order and ignores fields it does not use" {
+    let json: str = "{\".b\": {\"absolute\": \"/h/.b\", \"sourceAbsolute\": \"/repo/dot_b\", \"sourceRelative\": \"dot_b\", \"extra\": [1, 2]}, \".a\": {\"sourceRelative\": \"dot_a\"}}"
+    let entries: Vec<Entry> = parse_managed(json, "/repo")?
+    assert entries.len() == 2u64
+    assert entries[0].target == ".b" && entries[0].source == "dot_b"
+    assert entries[1].target == ".a" && entries[1].source == "dot_a"
+}
+
+test "parse_managed treats an empty managed list as no files" {
+    assert parse_managed("{}", "/repo")?.is_empty()
+    assert parse_managed("  \n ", "/repo")?.is_empty()
+}
+
+test "parse_managed refuses a document that is not an object" {
+    let got: Option<Fault> = try {
+        let _ = parse_managed("[]", "/repo")?
+        Option.None
+    } catch {
+        Fault { path, what } => Option.Some(Fault { path: path, what: what }),
+    }
+    let .Some(fault) = got else { assert false }
+    assert fault.path == "/repo"
+    assert fault.what == "managed json is not an object"
+    assert !fault.what.contains("[")
+}
+
+test "parse_managed refuses broken json without quoting it" {
+    let broken: str = "{\".a\": {"
+    let got: Option<Fault> = try {
+        let _ = parse_managed(broken, "/repo")?
+        Option.None
+    } catch {
+        Fault { path, what } => Option.Some(Fault { path: path, what: what }),
+    }
+    let .Some(fault) = got else { assert false }
+    assert fault.path == "/repo"
+    assert fault.what == "managed json is invalid"
+    assert !fault.what.contains("{")
+}
+
+test "parse_managed refuses an entry with no source" {
+    let got: Option<Fault> = try {
+        let _ = parse_managed("{\"x\": {\"absolute\": \"/h/x\"}}", "/repo")?
+        Option.None
+    } catch {
+        Fault { path, what } => Option.Some(Fault { path: path, what: what }),
+    }
+    let .Some(fault) = got else { assert false }
+    assert fault.path == "x"
+    assert fault.what == "entry has no source"
+}
+
+test "parse_managed refuses a source outside the repo" {
+    let json: str = "{\"x\": {\"sourceAbsolute\": \"/repo-old/dot_x\", \"sourceRelative\": \"dot_x\"}}"
+    let got: Option<Fault> = try {
+        let _ = parse_managed(json, "/repo")?
+        Option.None
+    } catch {
+        Fault { path, what } => Option.Some(Fault { path: path, what: what }),
+    }
+    let .Some(fault) = got else { assert false }
+    assert fault.path == "x"
+    assert fault.what == "source is outside the repo"
+}
+
+test "config_key is stable while a chezmoi config is missing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cfg")?
+        let home: str = std.r#test.TempDir.path(dir)
+        let same: bool = try {
+            provide { std.sys.Env.Test } {
+                let first: str = config_key(home)?
+                first.len() > 0u64 && config_key(home)? == first
+            }
+        } catch {
+            Fault { .. } => false,
+        }
+        assert same
+        std.r#test.TempDir.close(move dir)?
+    }
+}
+
+test "config_key follows the chezmoi config contents" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cfg")?
+        let home: str = std.r#test.TempDir.path(dir)
+        let followed: bool = try {
+            provide { std.sys.Env.Test } {
+                let before: str = config_key(home)?
+                let conf: str = std.path.join(home, ".config/chezmoi")
+                std.sys.Fs.make_dir_all(conf)?
+                let file: str = std.path.join(conf, "chezmoi.toml")
+                std.sys.Fs.write_atomic(file, "sourceDir = \"/one\"")?
+                let one: str = config_key(home)?
+                std.sys.Fs.write_atomic(file, "sourceDir = \"/two\"")?
+                let two: str = config_key(home)?
+                std.sys.Fs.write_atomic(file, "sourceDir = \"/one\"")?
+                let again: str = config_key(home)?
+                before != one && one != two && two != again && again == one
+            }
+        } catch {
+            std.sys.IoError { .. } => false,
+            Fault { .. } => false,
+        }
+        assert followed
+        std.r#test.TempDir.close(move dir)?
+    }
+}
+
+/// A deterministic chezmoi: it answers only the exact calls `catalog` makes, so a wrong
+/// program, argument or working directory comes back as exit 64 instead of passing.
+priv layer FakeChezmoi(move home: str, move repo: str, move fail_all: bool): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let bad: std.sys.Output = std.sys.Output {
+            status: std.sys.Exit.Code { code: 64u8 },
+            stdout: "",
+            stderr: "SECRET STDERR",
+        }
+        if cmd.program != "chezmoi" || cmd.cwd != home { return bad }
+        if fail_all {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 2u8 },
+                stdout: "SECRET STDOUT",
+                stderr: "SECRET STDERR",
+            }
+        }
+        let verb: str = if cmd.args.len() > 0u64 { cmd.args[0].clone() } else { "" }
+        if verb == "source-path" {
+            if cmd.args.len() != 1u64 { return bad }
+            let answer: str = repo.clone()
+            answer.push("\n")
+            return std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: answer, stderr: "" }
+        }
+        if verb == "managed" {
+            let exact: bool = cmd.args.len() == 7u64
+                && cmd.args[1] == "--include"
+                && cmd.args[2] == "files,symlinks"
+                && cmd.args[3] == "--path-style"
+                && cmd.args[4] == "all"
+                && cmd.args[5] == "--format"
+                && cmd.args[6] == "json"
+            if !exact { return bad }
+            let json: str = "{\".a\": {\"absolute\": \""
+            json.push(home)
+            json.push("/.a\", \"sourceAbsolute\": \"")
+            json.push(repo)
+            json.push("/dot_a\", \"sourceRelative\": \"dot_a\"}, \".b\": {\"absolute\": \"")
+            json.push(home)
+            json.push("/.b\", \"sourceAbsolute\": \"")
+            json.push(repo)
+            json.push("/dot_b\", \"sourceRelative\": \"dot_b\"}}")
+            return std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: json, stderr: "" }
+        }
+        if verb == "cat" {
+            if cmd.args.len() != 2u64 { return bad }
+            let answer: str = "R:"
+            answer.push(cmd.args[1].clone())
+            answer.push("\n")
+            return std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: answer, stderr: "" }
+        }
+        bad
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 {
+        1u32
+    }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() {
+        ()
+    }
+
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+test "chezmoi calls find the repo, list managed files and render each target" {
+    provide { FakeChezmoi("/home/test", "/repo", false) } {
+        assert source_dir("/home/test")? == "/repo"
+        let entries: Vec<Entry> = managed("/home/test", "/repo")?
+        assert entries.len() == 2u64
+        assert entries[0].target == ".a" && entries[0].source == "dot_a"
+        assert entries[1].target == ".b" && entries[1].source == "dot_b"
+        let no_targets: Vec<str> = Vec.new()
+        assert render("/home/test", no_targets)?.is_empty()
+        let targets: Vec<str> = Vec.new()
+        targets.push(".a")
+        targets.push(".b")
+        let rendered: Vec<Vec<u8>> = render("/home/test", targets)?
+        assert rendered.len() == 2u64
+        assert text_of(rendered[0]) == "R:.a\n"
+        assert text_of(rendered[1]) == "R:.b\n"
+    }
+}
+
+test "chezmoi failures become exit codes, never its error text" {
+    let home: str = "/home/test"
+    provide { FakeChezmoi(home.clone(), "/repo", true) } {
+        let dir: Option<Fault> = try {
+            let _ = source_dir(home)?
+            Option.None
+        } catch {
+            Fault { path, what } => Option.Some(Fault { path: path, what: what }),
+        }
+        let .Some(dir_fault) = dir else { assert false }
+        assert dir_fault.path == "chezmoi"
+        assert dir_fault.what.contains("code(2)")
+        assert !dir_fault.what.contains("SECRET")
+
+        let listed: Option<Fault> = try {
+            let _ = managed(home, "/repo")?
+            Option.None
+        } catch {
+            Fault { path, what } => Option.Some(Fault { path: path, what: what }),
+        }
+        let .Some(list_fault) = listed else { assert false }
+        assert list_fault.path == "chezmoi"
+        assert list_fault.what.contains("code(2)")
+        assert !list_fault.what.contains("SECRET")
+
+        let targets: Vec<str> = Vec.new()
+        targets.push(".a")
+        let rendered: Option<Fault> = try {
+            let _ = render(home, targets)?
+            Option.None
+        } catch {
+            Fault { path, what } => Option.Some(Fault { path: path, what: what }),
+        }
+        let .Some(render_fault) = rendered else { assert false }
+        assert render_fault.path == ".a"
+        assert render_fault.what.contains("code(2)")
+        assert !render_fault.what.contains("SECRET")
+    }
+}
+
+test "parse_managed reads attributes from the file name, not its folders" {
+    let json = "{\"d/x\":{\"sourceRelative\":\"private_dot_d/executable_private_x\",\"sourceAbsolute\":\"/r/private_dot_d/executable_private_x\"},\"d/y\":{\"sourceRelative\":\"private_dot_d/y.tmpl\",\"sourceAbsolute\":\"/r/private_dot_d/y.tmpl\"}}"
+    let got = parse_managed(json, "/r")?
+    assert got.len() == 2
+    assert got[0].exec && got[0].owner_only && got[0].kind == .File
+    assert !got[1].owner_only && got[1].kind == .Template
+}

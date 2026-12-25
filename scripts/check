@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Done-check for one bmoi file: type-check the package, then run that file's tests.
+set -uo pipefail
+usage() { echo "usage: scripts/check FILE.blood MIN_TESTS   (runs FILE_tests.blood; exit 0 only on PASS)"; }
+case "${1:-}" in -h|--help) usage; exit 0 ;; esac
+[ $# -eq 2 ] && [[ $2 =~ ^[0-9]+$ ]] || { usage >&2; exit 2; }
+cd "$(dirname "$0")/../src" || exit 2
+export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="${BLOOD_CC:-clang-19}"
+file=$(basename "$1") min=$2 tests="$(basename "$1" .blood)_tests.blood"
+fail() { echo "FAIL $file: $1"; exit 1; }
+[ -f "$file" ] || fail "no such file"
+[ -f "$tests" ] || fail "no test file $tests"
+timeout 120 blood check || fail "blood check"
+out=$(timeout 300 blood test "$tests" 2>&1); rc=$?
+printf '%s\n' "$out" | tail -40
+[ $rc -eq 0 ] || fail "blood test exit $rc"
+passed=$(printf '%s\n' "$out" | grep -oE 'passed=[0-9]+' | tail -1 | cut -d= -f2)
+[ "${passed:-0}" -ge "$min" ] || fail "${passed:-0} tests passed, need $min"
+echo "PASS $file $passed tests"

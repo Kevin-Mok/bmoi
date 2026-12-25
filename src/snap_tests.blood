@@ -1,0 +1,155 @@
+/// Tests for `snap`: the stamp cache, every live kind, and source text.
+namespace bmoi;
+
+test "hex_digest is lowercase SHA-256 of the bytes" {
+    let empty: Vec<u8> = std.bytes.of_str("")
+    let abc: Vec<u8> = std.bytes.of_str("abc")
+    assert hex_digest(empty) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert hex_digest(abc) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert std.enc.is_lower_hex(hex_digest(abc))
+}
+
+test "snap_live reports a missing path with no stamp" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "snap_missing")?
+        defer { let _ = try { std.os.remove_all(root)?; 0i32 } catch { std.os.Errno { .. } => 0i32 } }
+        let path: str = std.path.join(root, "gone.conf")
+        let got: Snapped = snap_live(path, no_stamp(), 0)?
+        assert got.snap == Snap { live: Live.Missing, hash: "", len: 0, mode: 0 }
+        assert got.stamp == no_stamp()
+    }
+}
+
+test "snap_live hashes a regular file, keeps its length and records the stamp" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "snap_file")?
+        defer { let _ = try { std.os.remove_all(root)?; 0i32 } catch { std.os.Errno { .. } => 0i32 } }
+        let path: str = std.path.join(root, "a.conf")
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("abc"))?
+        let want: str = hex_digest(std.bytes.of_str("abc"))
+        let got: Snapped = snap_live(path, no_stamp(), 0)?
+        assert got.snap.live == Live.File
+        assert got.snap.hash == want
+        assert got.snap.len == 3u64
+        assert got.snap.mode != 0u32
+        assert (got.snap.mode & 256u32) == 256u32
+        assert (got.snap.mode & 4095u32) == got.snap.mode
+        assert got.stamp.hash == want
+        assert got.stamp.len == 3u64
+        assert got.stamp.mtime > 0
+        assert got.stamp.inode > 0u64
+    }
+}
+
+test "snap_live hashes a symlink to its exact link text" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "snap_link")?
+        defer { let _ = try { std.os.remove_all(root)?; 0i32 } catch { std.os.Errno { .. } => 0i32 } }
+        let target: str = std.path.join(root, "target.conf")
+        std.sys.Fs.write_atomic(target, std.bytes.of_str("x"))?
+        let link: str = std.path.join(root, "link.conf")
+        std.os.symlink(target, link)?
+        let got: Snapped = snap_live(link, no_stamp(), 0)?
+        assert got.snap.live == Live.Link
+        assert got.snap.hash == target
+        assert got.snap.hash != hex_digest(std.bytes.of_str("x"))
+        assert got.snap.mode != 0u32
+    }
+}
+
+test "snap_live reports a folder as other and hashes nothing" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "snap_dir")?
+        defer { let _ = try { std.os.remove_all(root)?; 0i32 } catch { std.os.Errno { .. } => 0i32 } }
+        let folder: str = std.path.join(root, "folder")
+        std.sys.Fs.make_dir_all(folder)?
+        let got: Snapped = snap_live(folder, no_stamp(), 0)?
+        assert got.snap.live == Live.Other
+        assert got.snap.hash == ""
+        assert got.snap.len == 0u64
+        assert got.snap.mode == 0u32
+    }
+}
+
+test "snap_live reuses the cached hash while the stamp still matches" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "snap_cache")?
+        defer { let _ = try { std.os.remove_all(root)?; 0i32 } catch { std.os.Errno { .. } => 0i32 } }
+        let path: str = std.path.join(root, "a.conf")
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("abc"))?
+        let first: Snapped = snap_live(path, no_stamp(), 0)?
+        let old: Stamp = Stamp {
+            len: first.stamp.len, mtime: first.stamp.mtime, ctime: first.stamp.ctime,
+            inode: first.stamp.inode, hash: "sentinel",
+        }
+        let saved_at: i64 = first.stamp.mtime + 10_000_000_000
+        let got: Snapped = snap_live(path, old, saved_at)?
+        assert got.snap.hash == "sentinel"
+        assert got.stamp.hash == "sentinel"
+        assert got.stamp.mtime == first.stamp.mtime
+        assert got.stamp.len == first.stamp.len
+    }
+}
+
+test "snap_live rehashes when the file is within a second of the last save" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "snap_second")?
+        defer { let _ = try { std.os.remove_all(root)?; 0i32 } catch { std.os.Errno { .. } => 0i32 } }
+        let path: str = std.path.join(root, "a.conf")
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("abc"))?
+        let want: str = hex_digest(std.bytes.of_str("abc"))
+        let first: Snapped = snap_live(path, no_stamp(), 0)?
+        let old: Stamp = Stamp {
+            len: first.stamp.len, mtime: first.stamp.mtime, ctime: first.stamp.ctime,
+            inode: first.stamp.inode, hash: "sentinel",
+        }
+        let same: Snapped = snap_live(path, old, first.stamp.mtime)?
+        assert same.snap.hash == want
+        let edge: Snapped = snap_live(path, old, first.stamp.mtime + 1_000_000_000)?
+        assert edge.snap.hash == want
+    }
+}
+
+test "snap_source hashes a symlink_ source to its trimmed text" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "snap_source_link")?
+        defer { let _ = try { std.os.remove_all(root)?; 0i32 } catch { std.os.Errno { .. } => 0i32 } }
+        let link: str = std.path.join(root, "symlink_target")
+        std.os.symlink("/tmp/bmoi-source-target\n", link)?
+        let got: Snapped = snap_source(link, Kind.Link, no_stamp(), 0)?
+        assert got.snap.live == Live.Link
+        assert got.snap.hash == "/tmp/bmoi-source-target"
+        assert got.snap.hash != "/tmp/bmoi-source-target\n"
+        assert got.stamp.hash == got.snap.hash
+    }
+}
+
+test "snap_source hashes file and template sources and faults when the source is missing" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "snap_source")?
+        defer { let _ = try { std.os.remove_all(root)?; 0i32 } catch { std.os.Errno { .. } => 0i32 } }
+        let body: str = std.path.join(root, "dot_body")
+        std.sys.Fs.write_atomic(body, std.bytes.of_str("body"))?
+        let empty: str = std.path.join(root, "dot_empty")
+        std.sys.Fs.write_atomic(empty, std.bytes.of_str(""))?
+
+        let file: Snapped = snap_source(body, Kind.File, no_stamp(), 0)?
+        assert file.snap.live == Live.File
+        assert file.snap.hash == hex_digest(std.bytes.of_str("body"))
+        assert file.snap.len == 4u64
+        let tmpl: Snapped = snap_source(body, Kind.Template, no_stamp(), 0)?
+        assert tmpl.snap.live == Live.File
+        assert tmpl.snap.hash == file.snap.hash
+
+        let blank: Snapped = snap_source(empty, Kind.File, no_stamp(), 0)?
+        assert blank.snap.hash == hex_digest(std.bytes.of_str(""))
+        assert blank.snap.len == 0u64
+
+        let gone: str = std.path.join(root, "dot_gone")
+        let ok: bool = try {
+            let _: Snapped = snap_source(gone, Kind.File, no_stamp(), 0)?
+            true
+        } catch { Fault { .. } => false }
+        assert !ok
+    }
+}

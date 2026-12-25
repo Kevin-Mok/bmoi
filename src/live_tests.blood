@@ -1,0 +1,215 @@
+/// Tests for live writes: modes, parent folders, and refusing a file that changed after its scan.
+namespace bmoi
+
+priv fn test_masked_mode(home: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let probe: str = std.path.join(home, ".umask-probe")
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(probe), std.sys.OpenHow.CreateNew, 0o777u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let masked: u32 = (std.sys.Fs.lstat(probe)?.mode & 4095u16).to_u32()
+    std.sys.Fs.remove(probe)?
+    masked
+}
+
+priv fn test_stamp(path: str) -> Stamp needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.lstat(path)?
+    Stamp { len: st.len, mtime: st.modified.ns, ctime: st.changed.ns, inode: st.inode, hash: "" }
+}
+
+priv fn test_live(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn test_mode(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(path)?.mode & 4095u16
+}
+
+priv fn test_entry(target: str, exec: bool, owner_only: bool) -> Entry {
+    Entry { target: target.clone(), source: target.clone(), kind: Kind.File, exec: exec, owner_only: owner_only }
+}
+
+test "write_live creates a missing file and every parent folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmoi_live_new")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.path.join(td.path(), "home")
+        let path: str = std.path.join(home, "a/b/note.conf")
+        let payload: Vec<u8> = std.bytes.of_str("hello\n")
+        let out: Outcome = write_live(home, test_entry("a/b/note.conf", false, false), payload.view_of(), no_stamp())?
+        assert out is Outcome.Done
+        assert std.sys.Fs.read_text(path)? == "hello\n"
+        let parent: str = std.path.parent(path)?
+        assert std.sys.Fs.lstat(parent)?.kind is std.sys.FileKind.Dir
+        assert std.sys.Fs.lstat(std.path.parent(parent)?)?.kind is std.sys.FileKind.Dir
+    }
+}
+
+test "write_live keeps an existing mode and adds every execute bit its read bits cover" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmoi_live_keep")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = td.path()
+        let plain: str = std.path.join(home, "plain.conf")
+        test_live(plain, "old", 0o640u32)?
+        let seen: Stamp = test_stamp(plain)?
+        let payload: Vec<u8> = std.bytes.of_str("new")
+        assert write_live(home, test_entry("plain.conf", true, false), payload.view_of(), seen)? is Outcome.Done
+        assert test_mode(plain)? == 0o750u16
+        assert std.sys.Fs.read_text(plain)? == "new"
+        let other: str = std.path.join(home, "other.conf")
+        test_live(other, "before", 0o604u32)?
+        let other_seen: Stamp = test_stamp(other)?
+        assert write_live(home, test_entry("other.conf", false, false), payload.view_of(), other_seen)? is Outcome.Done
+        assert test_mode(other)? == 0o604u16
+    }
+}
+
+test "write_live gives a new file 0666 or 0777 minus the umask" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmoi_live_umask")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = td.path()
+        let masked: u32 = test_masked_mode(home)?
+        let payload: Vec<u8> = std.bytes.of_str("x")
+        assert write_live(home, test_entry("plain.conf", false, false), payload.view_of(), no_stamp())? is Outcome.Done
+        assert test_mode(std.path.join(home, "plain.conf"))?.to_u32() == (masked & 0o666u32)
+        assert write_live(home, test_entry("tool.sh", true, false), payload.view_of(), no_stamp())? is Outcome.Done
+        assert test_mode(std.path.join(home, "tool.sh"))?.to_u32() == masked
+    }
+}
+
+test "write_live gives a new private_ file owner-only bits, executable or not" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmoi_live_private")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = td.path()
+        let masked: u32 = test_masked_mode(home)?
+        let payload: Vec<u8> = std.bytes.of_str("x")
+        assert write_live(home, test_entry("secret.conf", false, true), payload.view_of(), no_stamp())? is Outcome.Done
+        assert test_mode(std.path.join(home, "secret.conf"))?.to_u32() == (masked & 0o600u32)
+        assert write_live(home, test_entry("secret.sh", true, true), payload.view_of(), no_stamp())? is Outcome.Done
+        assert test_mode(std.path.join(home, "secret.sh"))?.to_u32() == (masked & 0o700u32)
+    }
+}
+
+test "write_live tightens an existing private_ file to owner-only" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmoi_live_tighten")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = td.path()
+        let loose: str = std.path.join(home, "loose.conf")
+        test_live(loose, "old", 0o644u32)?
+        let seen: Stamp = test_stamp(loose)?
+        let payload: Vec<u8> = std.bytes.of_str("new")
+        assert write_live(home, test_entry("loose.conf", false, true), payload.view_of(), seen)? is Outcome.Done
+        assert test_mode(loose)? == 0o600u16
+        let run: str = std.path.join(home, "run.sh")
+        test_live(run, "old", 0o644u32)?
+        let run_seen: Stamp = test_stamp(run)?
+        assert write_live(home, test_entry("run.sh", true, true), payload.view_of(), run_seen)? is Outcome.Done
+        assert test_mode(run)? == 0o700u16
+    }
+}
+
+test "write_live races and writes nothing when the live file changed since seen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmoi_live_race")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = td.path()
+        let path: str = std.path.join(home, "race.conf")
+        test_live(path, "old", 0o644u32)?
+        let seen: Stamp = test_stamp(path)?
+        std.sys.write_text(path, "edited live text")?
+        let payload: Vec<u8> = std.bytes.of_str("repo bytes")
+        let out: Outcome = write_live(home, test_entry("race.conf", false, false), payload.view_of(), seen)?
+        assert out is Outcome.Raced
+        assert std.sys.Fs.read_text(path)? == "edited live text"
+        assert test_mode(path)? == 0o644u16
+    }
+}
+
+test "write_live races rather than recreating a live file deleted after the scan" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmoi_live_gone")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = td.path()
+        let path: str = std.path.join(home, "gone.conf")
+        test_live(path, "old", 0o644u32)?
+        let seen: Stamp = test_stamp(path)?
+        std.sys.Fs.remove(path)?
+        let payload: Vec<u8> = std.bytes.of_str("repo bytes")
+        assert write_live(home, test_entry("gone.conf", false, false), payload.view_of(), seen)? is Outcome.Raced
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "fix_mode adds execute bits, keeps the rest of the mode, and reports Kept when unchanged" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmoi_live_fix")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = td.path()
+        let odd: str = std.path.join(home, "odd.conf")
+        test_live(odd, "x", 0o604u32)?
+        let seen: Stamp = test_stamp(odd)?
+        assert fix_mode(home, test_entry("odd.conf", true, false), seen)? is Outcome.Done
+        assert test_mode(odd)? == 0o705u16
+        assert std.sys.Fs.read_text(odd)? == "x"
+        let ready: str = std.path.join(home, "ready.conf")
+        test_live(ready, "x", 0o700u32)?
+        let ready_seen: Stamp = test_stamp(ready)?
+        assert fix_mode(home, test_entry("ready.conf", true, true), ready_seen)? is Outcome.Kept
+        assert test_mode(ready)? == 0o700u16
+    }
+}
+
+test "fix_mode tightens a private_ file and races when it changed after seen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmoi_live_fix_race")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = td.path()
+        let loose: str = std.path.join(home, "loose.conf")
+        test_live(loose, "x", 0o644u32)?
+        let seen: Stamp = test_stamp(loose)?
+        assert fix_mode(home, test_entry("loose.conf", false, true), seen)? is Outcome.Done
+        assert test_mode(loose)? == 0o600u16
+        let raced: str = std.path.join(home, "raced.conf")
+        test_live(raced, "x", 0o644u32)?
+        let raced_seen: Stamp = test_stamp(raced)?
+        std.sys.write_text(raced, "changed live text")?
+        assert fix_mode(home, test_entry("raced.conf", true, false), raced_seen)? is Outcome.Raced
+        assert test_mode(raced)? == 0o644u16
+    }
+}
+
+test "fix_mode races on a missing live file and leaves it missing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmoi_live_fix_gone")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = td.path()
+        let path: str = std.path.join(home, "gone.conf")
+        test_live(path, "x", 0o644u32)?
+        let seen: Stamp = test_stamp(path)?
+        std.sys.Fs.remove(path)?
+        assert fix_mode(home, test_entry("gone.conf", true, false), seen)? is Outcome.Raced
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "write_live makes a link for a link entry, replaces an old link, and never writes its text as a file" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "live_link")?
+        defer { let _ = try { std.os.remove_all(root)?; 0i32 } catch { std.os.Errno { .. } => 0i32 } }
+        let e = Entry { target: "sub/link", source: "sub/symlink_link", kind: .Link, exec: false, owner_only: false }
+        let path = std.path.join(root, "sub/link")
+        assert write_live(root, e, std.bytes.of_str("first target"), no_stamp())? == .Done
+        assert std.sys.Fs.read_link(path)? == "first target"
+        let seen = snap_live(path, no_stamp(), 0)?
+        assert write_live(root, e, std.bytes.of_str("second"), seen.stamp)? == .Done
+        assert std.sys.Fs.read_link(path)? == "second"
+        assert write_live(root, e, std.bytes.of_str("third"), seen.stamp)? == .Raced
+        assert std.sys.Fs.read_link(path)? == "second"
+        assert std.sys.Fs.list(std.path.join(root, "sub"))?.len() == 1
+    }
+}

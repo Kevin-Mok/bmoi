@@ -1,0 +1,238 @@
+/// Tests for `repo`: backups, live imports, and template merges. Never touches the real home.
+namespace bmoi
+
+/// The stamp `seen` for a file on disk now.
+priv fn repo_test_stamp(path: str) -> Stamp needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path)?
+    Stamp { len: st.len, mtime: st.modified.ns, ctime: st.changed.ns, inode: st.inode, hash: "" }
+}
+
+priv fn repo_test_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match std.path.parent_view(path) {
+        .Some(value) => {
+            let parent: str = value.to_owned();
+            std.sys.Fs.make_dir_all(parent)?
+        },
+        .None => (),
+    };
+    std.sys.write_text(path, text)?
+}
+
+priv fn repo_test_entry(target: str, source: str, kind: Kind) -> Entry {
+    Entry { target: target.clone(), source: source.clone(), kind: kind, exec: false, owner_only: false }
+}
+
+test "backup copies the old repo bytes and leaves the repo file alone" {
+    provide { std.sys.Host, std.os.Libc } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("repo-backup")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let repo: str = std.r#test.TempDir.join(d, "repo")?
+        let run: str = std.r#test.TempDir.join(d, "run")?
+        std.sys.Fs.make_dir_all(repo)?
+        let source: str = "dot_config/a.conf"
+        let repo_path: str = std.path.join(repo, source)
+        repo_test_put(repo_path, "repo v1\n")?
+        backup(repo, source, run)?
+        let saved: str = std.path.join(run, source)
+        assert std.sys.Fs.read_text(saved)? == "repo v1\n"
+        assert std.sys.Fs.read_text(repo_path)? == "repo v1\n"
+        assert std.sys.Fs.stat(saved)?.mode & 511u16 == 384u16
+    }
+}
+
+test "import_live copies a live edit into the repo and backs up the repo bytes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("repo-import")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home: str = std.r#test.TempDir.join(d, "home")?
+        let repo: str = std.r#test.TempDir.join(d, "repo")?
+        let run: str = std.r#test.TempDir.join(d, "run")?
+        std.sys.Fs.make_dir_all(repo)?
+        let source: str = "dot_a.conf"
+        let target: str = ".a.conf"
+        let repo_path: str = std.path.join(repo, source)
+        let live_path: str = std.path.join(home, target)
+        repo_test_put(repo_path, "repo old\n")?
+        repo_test_put(live_path, "live edit\n")?
+        let seen: Stamp = repo_test_stamp(live_path)?
+        let e: Entry = repo_test_entry(target, source, .File)
+        assert import_live(home, repo, e, run, seen)? is Outcome.Done
+        assert std.sys.Fs.read_text(repo_path)? == "live edit\n"
+        assert std.sys.Fs.read_text(std.path.join(run, source))? == "repo old\n"
+    }
+}
+
+test "import_live never renames the repo file" {
+    provide { std.sys.Host, std.os.Libc } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("repo-rename")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home: str = std.r#test.TempDir.join(d, "home")?
+        let repo: str = std.r#test.TempDir.join(d, "repo")?
+        let run: str = std.r#test.TempDir.join(d, "run")?
+        std.sys.Fs.make_dir_all(repo)?
+        let source: str = "dot_a.conf"
+        let target: str = ".a.conf"
+        let repo_path: str = std.path.join(repo, source)
+        let live_path: str = std.path.join(home, target)
+        repo_test_put(repo_path, "repo old\n")?
+        repo_test_put(live_path, "another edit\n")?
+        let seen: Stamp = repo_test_stamp(live_path)?
+        let e: Entry = repo_test_entry(target, source, .File)
+        assert import_live(home, repo, e, run, seen)? is Outcome.Done
+        let names: Vec<std.sys.DirEntry> = std.sys.Fs.list(repo)?
+        assert names.len() == 1
+        assert names[0].name == "dot_a.conf"
+        assert !std.sys.Fs.exists(std.path.join(repo, "private_dot_a.conf"))?
+    }
+}
+
+test "a failed backup leaves the repo file untouched" {
+    provide { std.sys.Host, std.os.Libc } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("repo-bail")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home: str = std.r#test.TempDir.join(d, "home")?
+        let repo: str = std.r#test.TempDir.join(d, "repo")?
+        let run: str = std.r#test.TempDir.join(d, "run")?
+        std.sys.Fs.make_dir_all(repo)?
+        let source: str = "dot_config/a.conf"
+        let target: str = ".config/a.conf"
+        let repo_path: str = std.path.join(repo, source)
+        let live_path: str = std.path.join(home, target)
+        repo_test_put(repo_path, "repo old\n")?
+        repo_test_put(live_path, "live edit\n")?
+        // A plain file where the backup folder must go makes the backup fail.
+        repo_test_put(std.path.join(run, "dot_config"), "blocker\n")?
+        let seen: Stamp = repo_test_stamp(live_path)?
+        let e: Entry = repo_test_entry(target, source, .File)
+        let got: Option<Outcome> = try { .Some(import_live(home, repo, e, run, seen)?) } catch { Fault { .. } => .None };
+        assert got is Option.None
+        assert std.sys.Fs.read_text(repo_path)? == "repo old\n"
+        assert !std.sys.Fs.exists(std.path.join(run, source))?
+    }
+}
+
+test "import_live reports Raced and writes nothing when live changed since seen" {
+    provide { std.sys.Host, std.os.Libc } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("repo-raced")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home: str = std.r#test.TempDir.join(d, "home")?
+        let repo: str = std.r#test.TempDir.join(d, "repo")?
+        let run: str = std.r#test.TempDir.join(d, "run")?
+        std.sys.Fs.make_dir_all(repo)?
+        let source: str = "dot_a.conf"
+        let target: str = ".a.conf"
+        let repo_path: str = std.path.join(repo, source)
+        let live_path: str = std.path.join(home, target)
+        repo_test_put(repo_path, "repo old\n")?
+        repo_test_put(live_path, "first\n")?
+        let seen: Stamp = repo_test_stamp(live_path)?
+        repo_test_put(live_path, "changed after the scan\n")?
+        let e: Entry = repo_test_entry(target, source, .File)
+        assert import_live(home, repo, e, run, seen)? is Outcome.Raced
+        assert std.sys.Fs.read_text(repo_path)? == "repo old\n"
+        assert !std.sys.Fs.exists(std.path.join(run, source))?
+    }
+}
+
+test "merge_template merges a clean live edit into its template and backs it up" {
+    provide { std.sys.Host, std.os.Libc } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("repo-merge")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home: str = std.r#test.TempDir.join(d, "home")?
+        let repo: str = std.r#test.TempDir.join(d, "repo")?
+        let run: str = std.r#test.TempDir.join(d, "run")?
+        std.sys.Fs.make_dir_all(repo)?
+        let source: str = "dot_Xresources.tmpl"
+        let target: str = ".Xresources"
+        let repo_path: str = std.path.join(repo, source)
+        let live_path: str = std.path.join(home, target)
+        let template: str = "Hello {{ \"Bob\" }}\nunchanged\nworld\n"
+        let rendered: str = "Hello Bob\nunchanged\nworld\n"
+        repo_test_put(repo_path, template)?
+        repo_test_put(live_path, "Hello Bob\nunchanged\nworld!\n")?
+        let seen: Stamp = repo_test_stamp(live_path)?
+        let e: Entry = repo_test_entry(target, source, .Template)
+        let base: Vec<u8> = std.bytes.of_str(rendered)
+        assert merge_template(home, repo, e, base.view_of(), run, seen)? is Outcome.Done
+        assert std.sys.Fs.read_text(repo_path)? == "Hello {{ \"Bob\" }}\nunchanged\nworld!\n"
+        assert std.sys.Fs.read_text(std.path.join(run, source))? == template
+    }
+}
+
+test "merge_template leaves both files alone when the edit overlaps the template" {
+    provide { std.sys.Host, std.os.Libc } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("repo-overlap")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home: str = std.r#test.TempDir.join(d, "home")?
+        let repo: str = std.r#test.TempDir.join(d, "repo")?
+        let run: str = std.r#test.TempDir.join(d, "run")?
+        std.sys.Fs.make_dir_all(repo)?
+        let source: str = "dot_Xresources.tmpl"
+        let target: str = ".Xresources"
+        let repo_path: str = std.path.join(repo, source)
+        let live_path: str = std.path.join(home, target)
+        let template: str = "Hello {{ \"Bob\" }}\nkeep\n"
+        let rendered: str = "Hello Bob\nkeep\n"
+        repo_test_put(repo_path, template)?
+        repo_test_put(live_path, "Hello Alice\nkeep\n")?
+        let seen: Stamp = repo_test_stamp(live_path)?
+        let e: Entry = repo_test_entry(target, source, .Template)
+        let base: Vec<u8> = std.bytes.of_str(rendered)
+        assert merge_template(home, repo, e, base.view_of(), run, seen)? is Outcome.Kept
+        assert std.sys.Fs.exists(std.path.join(run, "merge.base"))?
+        assert std.sys.Fs.read_text(repo_path)? == template
+        assert !std.sys.Fs.exists(std.path.join(run, source))?
+    }
+}
+
+test "merge_template rejects a merged template that does not render to the live bytes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("repo-render")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home: str = std.r#test.TempDir.join(d, "home")?
+        let repo: str = std.r#test.TempDir.join(d, "repo")?
+        let run: str = std.r#test.TempDir.join(d, "run")?
+        std.sys.Fs.make_dir_all(repo)?
+        let source: str = "dot_Xresources.tmpl"
+        let target: str = ".Xresources"
+        let repo_path: str = std.path.join(repo, source)
+        let live_path: str = std.path.join(home, target)
+        let template: str = "Hi {{ \"NAME\" }}\nunchanged\nworld\n"
+        let rendered: str = "Hi NAME\nunchanged\nworld\n"
+        repo_test_put(repo_path, template)?
+        repo_test_put(live_path, "Hi NAME\nunchanged\nworld {{ \"x\" }}!\n")?
+        let seen: Stamp = repo_test_stamp(live_path)?
+        let e: Entry = repo_test_entry(target, source, .Template)
+        let base: Vec<u8> = std.bytes.of_str(rendered)
+        assert merge_template(home, repo, e, base.view_of(), run, seen)? is Outcome.Kept
+        assert std.sys.Fs.exists(std.path.join(run, "merge.base"))?
+        assert std.sys.Fs.exists(std.path.join(run, "merge.candidate"))?
+        assert std.sys.Fs.read_text(repo_path)? == template
+    }
+}
+
+test "merge_template reports Raced and writes nothing when live changed since seen" {
+    provide { std.sys.Host, std.os.Libc } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("repo-merge-raced")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home: str = std.r#test.TempDir.join(d, "home")?
+        let repo: str = std.r#test.TempDir.join(d, "repo")?
+        let run: str = std.r#test.TempDir.join(d, "run")?
+        std.sys.Fs.make_dir_all(repo)?
+        let source: str = "dot_Xresources.tmpl"
+        let target: str = ".Xresources"
+        let repo_path: str = std.path.join(repo, source)
+        let live_path: str = std.path.join(home, target)
+        let template: str = "Hello {{ \"Bob\" }}\nunchanged\nworld\n"
+        let rendered: str = "Hello Bob\nunchanged\nworld\n"
+        repo_test_put(repo_path, template)?
+        repo_test_put(live_path, "Hello Bob\nunchanged\nworld!\n")?
+        let seen: Stamp = repo_test_stamp(live_path)?
+        repo_test_put(live_path, "Hello Bob\nunchanged\nworld? again\n")?
+        let e: Entry = repo_test_entry(target, source, .Template)
+        let base: Vec<u8> = std.bytes.of_str(rendered)
+        assert merge_template(home, repo, e, base.view_of(), run, seen)? is Outcome.Raced
+        assert std.sys.Fs.read_text(repo_path)? == template
+        assert !std.sys.Fs.exists(std.path.join(run, source))?
+    }
+}

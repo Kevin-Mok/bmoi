@@ -1,0 +1,148 @@
+/// Writes to files under `$HOME`. Nothing is written if the file changed since `seen`.
+namespace bmoi
+
+pub fn write_live(home: str, e: Entry, bytes: [u8], seen: Stamp) -> Outcome needs { std.sys.Fs, std.os.Libc } fails { Fault } {
+    let path: str = std.path.join(home, e.target)
+    let now: std.Option<std.sys.Stat> = live_now(path)?
+    let replacing: bool = now is std.Option.Some(_)
+    match now {
+        std.Option.None {} => {
+            if seen.inode != 0u64 { return .Raced }
+        },
+        std.Option.Some { value: st } => {
+            let expected: bool = if e.kind is .Link { st.kind is std.sys.FileKind.Symlink } else { st.kind is std.sys.FileKind.File }
+            if seen.inode == 0u64 || !expected || !same_stamp(st, seen) {
+                return .Raced
+            }
+        },
+    }
+    if e.kind is .Link { return write_link(path, bytes)? }
+    let wanted: u32 = match now {
+        std.Option.Some { value: st } => wanted_mode((st.mode & 4095u16).to_u32(), e),
+        std.Option.None {} => new_mode(e),
+    }
+    ensure_parent(path)?
+    let staged: std.sys.AtomicFile = try {
+        if replacing {
+            std.sys.AtomicFile.create(path, 0o600u32)?
+        } else {
+            std.sys.AtomicFile.create(path, wanted)?
+        }
+    } catch {
+        std.sys.IoError { .. } => fail Fault { path: path.clone(), what: "cannot create a staging file" },
+    }
+    let failure: std.Option<str> = try {
+        std.sys.AtomicFile.write_all(staged, bytes)?
+        if replacing {
+            std.os.fchmod(staged.borrow_fd().raw_fd(), wanted)?
+        }
+        std.Option.None
+    } catch {
+        std.sys.IoError { .. } => std.Option.Some { value: "cannot write the staging file" },
+        std.os.Errno { .. } => std.Option.Some { value: "cannot set the live file mode" },
+    }
+    match failure {
+        std.Option.Some { value: what } => {
+            std.sys.AtomicFile.abort(move staged)
+            fail Fault { path: path.clone(), what: what }
+        },
+        std.Option.None {} => {},
+    }
+    try {
+        std.sys.AtomicFile.commit(move staged)?
+    } catch {
+        std.sys.IoError { .. } => fail Fault { path: path, what: "cannot publish the live file" },
+    }
+    .Done
+}
+
+pub fn fix_mode(home: str, e: Entry, seen: Stamp) -> Outcome needs { std.sys.Fs, std.os.Libc } fails { Fault } {
+    let path: str = std.path.join(home, e.target)
+    let now: std.Option<std.sys.Stat> = live_now(path)?
+    let st: std.sys.Stat = match now {
+        std.Option.None {} => return .Raced,
+        std.Option.Some { value: st } => st,
+    }
+    if seen.inode == 0u64 || !(st.kind is std.sys.FileKind.File) || !same_stamp(st, seen) {
+        return .Raced
+    }
+    let current: u32 = (st.mode & 4095u16).to_u32()
+    let wanted: u32 = wanted_mode(current, e)
+    if wanted == current { return .Kept }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { .. } => fail Fault { path: path.clone(), what: "cannot open the live file" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.set_file_mode(fd, wanted)?
+    } catch {
+        std.sys.IoError { .. } => fail Fault { path: path, what: "cannot set the live file mode" },
+    }
+    .Done
+}
+
+/// Points `path` at the link text in `bytes`, through a sibling link so `path` is never absent.
+priv fn write_link(path: str, bytes: [u8]) -> Outcome needs { std.sys.Fs } fails { Fault } {
+    let text: str = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => fail Fault { path: path.clone(), what: "link text is not UTF-8" },
+    }
+    ensure_parent(path)?
+    let staged: str = "$path.bmoi-link"
+    // Left over if an earlier run was killed between the two steps below.
+    let _ = try std.sys.Fs.remove(staged)
+    try {
+        std.sys.Fs.symlink(text, staged)?
+        std.sys.Fs.rename(staged, path)?
+    } catch {
+        std.sys.IoError { .. } => fail Fault { path: path.clone(), what: "cannot write the link" },
+    }
+    .Done
+}
+
+/// Creates every missing folder above the live path.
+priv fn ensure_parent(path: str) needs { std.sys.Fs } fails { Fault } {
+    let dir: std.Option<str> = try {
+        std.Option.Some { value: std.path.parent(path)? }
+    } catch {
+        std.NotFound { .. } => std.Option.None,
+    }
+    match dir {
+        std.Option.Some { value: parent } => {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                std.sys.IoError { .. } => fail Fault { path: path.clone(), what: "cannot create the parent folder" },
+            }
+        },
+        std.Option.None {} => {},
+    }
+}
+
+/// Metadata of the live path, or `None` when nothing stands there.
+priv fn live_now(path: str) -> std.Option<std.sys.Stat> needs { std.sys.Fs } fails { Fault } {
+    try {
+        std.Option.Some { value: std.sys.Fs.lstat(path)? }
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => std.Option.None,
+        std.sys.IoError { .. } => fail Fault { path: path.clone(), what: "cannot inspect the live file" },
+    }
+}
+
+/// Whether the metadata is still the file the scan saw.
+priv fn same_stamp(st: std.sys.Stat, seen: Stamp) -> bool {
+    st.len == seen.len && st.modified.ns == seen.mtime && st.changed.ns == seen.ctime && st.inode == seen.inode
+}
+
+/// The mode a brand-new file gets: `0666`/`0777`, or owner-only for `private_`, before the umask.
+priv fn new_mode(e: Entry) -> u32 {
+    let base: u32 = if e.owner_only { 0o600u32 } else { 0o666u32 }
+    if e.exec { base | ((base & 0o444u32) >> 2) } else { base }
+}
+
+/// The mode an existing file keeps, with its execute bits added and `private_` tightened to owner-only.
+priv fn wanted_mode(current: u32, e: Entry) -> u32 {
+    let base: u32 = if e.owner_only { current & 0o700u32 } else { current }
+    if e.exec { base | ((base & 0o444u32) >> 2) } else { base }
+}

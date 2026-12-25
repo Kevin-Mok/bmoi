@@ -1,0 +1,33 @@
+/// Picks the one action for a managed file. Pure: the first matching row of its table wins.
+namespace bmoi
+
+pub fn decide(e: Entry, want: Snap, live: Snap, last: str) -> Action {
+    // Row 1 (same inode) is handled before this call; nothing in the repo wins anything.
+    if want.live == .Missing { return .Same }
+    // Row 2: an empty repo file is never created.
+    if want.live == .File && want.len == 0 { return .Same }
+    // Row 3: an attribute we do not deploy.
+    if e.kind == .Unsupported { return .KeepUnsupported }
+    // Row 4.
+    if live.live == .Missing { return .WriteLive }
+    // Row 5: a folder, or the two sides disagree on symlink versus file.
+    if live.live != want.live || live.live == .Other {
+        if live.hash == want.hash { return .Same }
+        return .KeepType
+    }
+    // Row 6: same content still owes a missing execute bit or an owner-only tighten.
+    if live.hash == want.hash {
+        let exec_ok = !e.exec || (live.mode & 0o111u32) != 0u32
+        let owner_ok = !e.owner_only || (live.mode & 0o077u32) == 0u32
+        if exec_ok && owner_ok { return .Same }
+        return .FixMode
+    }
+    // Row 7.
+    if live.len == 0 { return .WriteLive }
+    // Row 8: an empty `last` counts as edited.
+    if !last.is_empty() && last == live.hash { return .WriteLive }
+    // Row 9.
+    if e.kind == .Template { return .MergeTemplate }
+    // Row 10.
+    .Import
+}

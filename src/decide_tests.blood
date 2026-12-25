@@ -1,0 +1,123 @@
+/// Tests for `decide`: one per row 2-10, plus the permission and `last` rules.
+namespace bmoi.decide_tests;
+
+priv fn ent(kind: bmoi.Kind, exec: bool, owner_only: bool) -> bmoi.Entry {
+    bmoi.Entry {
+        target: ".config/a.conf",
+        source: "dot_config/a.conf",
+        kind: kind,
+        exec: exec,
+        owner_only: owner_only
+    }
+}
+
+priv fn sn(live: bmoi.Live, hash: str, len: u64, mode: u32) -> bmoi.Snap {
+    bmoi.Snap { live: live, hash: hash.clone(), len: len, mode: mode }
+}
+
+test "an empty repo file is Same (row 2)" {
+    let want = sn(.File, "h-repo-empty", 0, 0o644u32)
+    let live = sn(.File, "h-live", 5, 0o644u32)
+    assert bmoi.decide(ent(.File, false, false), want, live, "") == .Same
+}
+
+test "an unsupported source attribute is KeepUnsupported (row 3)" {
+    let want = sn(.File, "h-repo", 5, 0o644u32)
+    let live = sn(.File, "h-live", 5, 0o644u32)
+    assert bmoi.decide(ent(.Unsupported, false, false), want, live, "") == .KeepUnsupported
+    assert bmoi.decide(ent(.Unsupported, false, false), want, sn(.Missing, "", 0, 0), "") == .KeepUnsupported
+}
+
+test "a missing live file is WriteLive (row 4)" {
+    let want = sn(.File, "h-repo", 5, 0o644u32)
+    let live = sn(.Missing, "", 0, 0)
+    assert bmoi.decide(ent(.File, false, false), want, live, "") == .WriteLive
+}
+
+test "a live folder is KeepType (row 5)" {
+    let want = sn(.File, "h-repo", 5, 0o644u32)
+    let live = sn(.Other, "", 0, 0o755u32)
+    assert bmoi.decide(ent(.File, false, false), want, live, "h-repo") == .KeepType
+}
+
+test "a symlink and a file with the same content are Same (row 5)" {
+    let want = sn(.File, "same-text", 9, 0o644u32)
+    let live = sn(.Link, "same-text", 9, 0)
+    assert bmoi.decide(ent(.File, false, false), want, live, "") == .Same
+}
+
+test "a symlink and a file with different content are KeepType (row 5)" {
+    let want = sn(.File, "h-repo", 5, 0o644u32)
+    let live = sn(.Link, "text-repo", 9, 0)
+    assert bmoi.decide(ent(.File, false, false), want, live, "") == .KeepType
+}
+
+test "equal content with matching permissions is Same (row 6)" {
+    let want = sn(.File, "h-repo", 5, 0o644u32)
+    let live = sn(.File, "h-repo", 5, 0o644u32)
+    assert bmoi.decide(ent(.File, false, false), want, live, "h-repo") == .Same
+}
+
+test "0755 live against 0775 repo is Same and ignores group write (row 6)" {
+    let want = sn(.File, "h-repo", 5, 0o775u32)
+    let live = sn(.File, "h-repo", 5, 0o755u32)
+    assert bmoi.decide(ent(.File, true, false), want, live, "h-repo") == .Same
+    assert bmoi.decide(ent(.File, false, false), want, sn(.File, "h-repo", 5, 0o600u32), "h-repo") == .Same
+}
+
+test "owner_only 0644 tightens to FixMode (row 6)" {
+    let want = sn(.File, "h-repo", 5, 0o600u32)
+    let live = sn(.File, "h-repo", 5, 0o644u32)
+    assert bmoi.decide(ent(.File, false, true), want, live, "h-repo") == .FixMode
+    assert bmoi.decide(ent(.File, false, true), want, sn(.File, "h-repo", 5, 0o600u32), "h-repo") == .Same
+}
+
+test "executable_ with no execute bit is FixMode (row 6)" {
+    let want = sn(.File, "h-repo", 5, 0o755u32)
+    let live = sn(.File, "h-repo", 5, 0o644u32)
+    assert bmoi.decide(ent(.File, true, false), want, live, "h-repo") == .FixMode
+    assert bmoi.decide(ent(.File, true, false), want, sn(.File, "h-repo", 5, 0o744u32), "h-repo") == .Same
+}
+
+test "an empty live file is WriteLive (row 7)" {
+    let want = sn(.File, "h-repo", 5, 0o644u32)
+    let live = sn(.File, "h-empty", 0, 0o644u32)
+    assert bmoi.decide(ent(.File, false, false), want, live, "") == .WriteLive
+}
+
+test "a live file unchanged since the last refresh is WriteLive (row 8)" {
+    let want = sn(.File, "h-repo", 5, 0o644u32)
+    let live = sn(.File, "h-live", 5, 0o644u32)
+    assert bmoi.decide(ent(.File, false, false), want, live, "h-live") == .WriteLive
+}
+
+test "an empty last counts as edited, so a changed file is Import (row 10)" {
+    let want = sn(.File, "h-repo", 5, 0o644u32)
+    let live = sn(.File, "h-live", 5, 0o644u32)
+    assert bmoi.decide(ent(.File, false, false), want, live, "") == .Import
+}
+
+test "an edited live file imports into the repo (row 10)" {
+    let want = sn(.File, "h-repo", 5, 0o644u32)
+    let live = sn(.File, "h-live", 5, 0o644u32)
+    assert bmoi.decide(ent(.File, false, false), want, live, "h-stale") == .Import
+}
+
+test "an edited template merges instead of importing (row 9)" {
+    let want = sn(.File, "h-repo-tmpl", 7, 0o644u32)
+    let live = sn(.File, "h-live", 5, 0o644u32)
+    assert bmoi.decide(ent(.Template, false, false), want, live, "h-stale") == .MergeTemplate
+    assert bmoi.decide(ent(.Template, false, false), want, live, "") == .MergeTemplate
+}
+
+test "a symlink unchanged since the last refresh is WriteLive (row 8)" {
+    let want = sn(.Link, "text-repo", 9, 0)
+    let live = sn(.Link, "text-live", 9, 0)
+    assert bmoi.decide(ent(.Link, false, false), want, live, "text-live") == .WriteLive
+}
+
+test "a symlink with changed text and a stale last is Import (row 10)" {
+    let want = sn(.Link, "text-repo", 9, 0)
+    let live = sn(.Link, "text-live", 9, 0)
+    assert bmoi.decide(ent(.Link, false, false), want, live, "text-stale") == .Import
+}

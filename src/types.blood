@@ -1,0 +1,65 @@
+/// Types shared by every part of `bmoi`. `target` is relative to `$HOME`, `source` to the repo.
+namespace bmoi
+
+@derive(std.Eq, std.Show, Copy, std.Json)
+pub enum Kind { File, Link, Template, Unsupported }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Live { Missing, File, Link, Other }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Action { Same, WriteLive, FixMode, Import, MergeTemplate, KeepType, KeepUnsupported }
+
+/// `Kept`: left alone on purpose. `Raced`: the file changed since it was looked at, nothing written.
+@derive(std.Eq, std.Show, Copy)
+pub enum Outcome { Done, Kept, Raced }
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Entry { pub target: str, pub source: str, pub kind: Kind, pub exec: bool, pub owner_only: bool }
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Stamp { pub len: u64, pub mtime: i64, pub ctime: i64, pub inode: u64, pub hash: str }
+
+/// `hash` is lowercase SHA-256 hex, or a symlink's text. `mode` is permission bits only (`0o7777`).
+@derive(std.Eq, std.Show)
+pub struct Snap { pub live: Live, pub hash: str, pub len: u64, pub mode: u32 }
+
+@derive(std.Eq, std.Show)
+pub struct Snapped { pub snap: Snap, pub stamp: Stamp }
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Record { pub target: str, pub last: str, pub live: Stamp, pub source: Stamp, pub rendered: str }
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct State {
+    pub version: u64,
+    pub saved_at: i64,
+    pub source_dir: str,
+    pub config_key: str,
+    pub tree_key: str,
+    pub entries: Vec<Entry>,
+    pub records: Vec<Record>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Fault { pub path: str, pub what: str }
+
+@derive(std.Eq, std.Show)
+pub struct Options { pub dry_run: bool, pub plain: bool, pub help: bool, pub paths: Vec<str> }
+
+@derive(std.Eq, std.Show)
+pub struct Summary {
+    pub imported: Vec<str>,
+    pub merged: Vec<str>,
+    pub updated: Vec<str>,
+    pub kept: Vec<Fault>,
+    pub failed: Vec<Fault>,
+    pub checked: u64,
+    pub ns: u64,
+    pub dry_run: bool,
+}
+
+pub const STATE_VERSION: u64 = 1
+
+/// The stamp of a file never seen: matches no real file.
+pub fn no_stamp() -> Stamp { Stamp { len: 0, mtime: 0, ctime: 0, inode: 0, hash: "" } }

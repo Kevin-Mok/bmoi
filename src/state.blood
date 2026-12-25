@@ -1,0 +1,130 @@
+/// The state file, and the first run's hashes taken from chezmoi.
+namespace bmoi
+
+/// The name a bad state file is moved to: `state.json` becomes `state.json.bad`, replacing an
+/// older one so every run starts from a clean load.
+priv fn moved_aside(path: str) -> str {
+    let p: str = path.clone();
+    p.push(".bad");
+    p
+}
+
+/// Moves a bad state file out of the way. A failed move is not fatal: the next save replaces it.
+priv fn move_aside(path: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.rename(path, moved_aside(path)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+/// `None` when missing. An unreadable or wrong-version file is moved aside, then `None`.
+pub fn load_state(path: str) -> Option<State> needs { std.sys.Fs } fails { Fault } {
+    let text: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is std.sys.IoKind.NotFound) {
+                move_aside(path)
+            };
+            .None
+        },
+        std.Malformed { .. } => {
+            move_aside(path)
+            .None
+        },
+    };
+    let Option.Some(body) = text else { return .None };
+    let decoded: Option<State> = try {
+        .Some(std.json.decode<State>(body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    };
+    let Option.Some(state) = decoded else {
+        move_aside(path)
+        return .None
+    };
+    if state.version != STATE_VERSION {
+        move_aside(path)
+        return .None
+    };
+    .Some(state)
+}
+
+pub fn save_state(path: str, s: State) needs { std.sys.Fs, std.os.Libc } fails { Fault } {
+    let text: str = std.json.encode(s);
+    let folder: str = std.path.parent(path) ?? ".";
+    match try std.sys.Fs.make_dir_all(folder) {
+        .Ok(_) => (),
+        .Err(e) => fail Fault { path: e.path, what: "cannot create the state folder" },
+    };
+    let file: std.sys.AtomicFile = match try std.sys.AtomicFile.create(path, 384u32) {
+        .Ok(f) => f,
+        .Err(e) => fail Fault { path: e.path, what: "cannot create the state file" },
+    };
+    match try std.sys.AtomicFile.write_all(file, text) {
+        .Ok(_) => (),
+        .Err(_) => {
+            std.sys.AtomicFile.abort(move file)
+            fail Fault { path: path.clone(), what: "cannot write the state file" }
+        },
+    };
+    match try std.os.fchmod(file.borrow_fd().raw_fd(), 384u32) {
+        .Ok(_) => (),
+        .Err(_) => {
+            std.sys.AtomicFile.abort(move file)
+            fail Fault { path: path.clone(), what: "cannot secure the state file" }
+        },
+    };
+    match try std.sys.AtomicFile.commit(move file) {
+        .Ok(_) => (),
+        .Err(_) => fail Fault { path: path.clone(), what: "cannot save the state file" },
+    }
+}
+
+/// Absolute path to `contentsSHA256`, from chezmoi's `entryState` bucket.
+pub fn parse_seed(json: str) -> Map<str, str> fails { Fault } {
+    let seed: Map<str, str> = Map.new();
+    try {
+        let o: std.json.Cursor = std.json.Cursor.new(json);
+        if !(o.kind()? is std.json.Kind.Object) {
+            fail Fault { path: "entryState", what: "bucket is not an object" }
+        };
+        loop {
+            match o.next_field()? {
+                .Some(f) => {
+                    let target: str = f.key_str()?;
+                    match f.value.opt_str("contentsSHA256")? {
+                        .Some(hash) => seed.insert(target, hash),
+                        .None => (),
+                    }
+                },
+                .None => break,
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail Fault { path: "entryState", what: "bad bucket JSON" },
+        _ => ?,
+    };
+    seed
+}
+
+pub fn seed(home: str) -> Map<str, str> needs { std.sys.Process } fails { Fault } {
+    let cmd: std.sys.Command = std.sys.command("chezmoi");
+    std.sys.arg(mut cmd, "state");
+    std.sys.arg(mut cmd, "get-bucket");
+    std.sys.arg(mut cmd, "--bucket=entryState");
+    std.sys.in_dir(mut cmd, home);
+    let out: std.sys.Output = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail Fault { path: "chezmoi", what: "cannot run chezmoi" },
+        std.sys.Nonzero { output } => {
+            let code: u8 = match output.status {
+                std.sys.Exit.Code { code } => code,
+                _ => 255u8,
+            };
+            fail Fault { path: "chezmoi", what: "state get-bucket exited $code" }
+        },
+    };
+    parse_seed(out.stdout)?
+}

@@ -1,0 +1,214 @@
+/// chezmoi source names: attributes, target paths, listing and duplicate sources.
+namespace bmoi
+
+/// What one source name says once its attributes are read. `name` is the target's leaf name
+/// before `dot_` is put back.
+priv struct Parsed {
+    name: str,
+    kind: Kind,
+    exec: bool,
+    owner_only: bool,
+    dot: bool,
+    literal: bool,
+}
+
+/// `s` without `p`, or `s` unchanged when it does not start with `p`.
+priv fn after_prefix(s: str, p: str) -> str {
+    std.text.strip_prefix(s, p) catch { NotFound { .. } => s.clone() }
+}
+
+/// chezmoi attributes `bmoi` does not apply: the live file is left alone and reported.
+priv fn is_unsupported_name(s: str) -> bool {
+    s.starts_with("readonly_") || s.starts_with("encrypted_") || s.starts_with("empty_")
+        || s.starts_with("run_") || s.starts_with("remove_") || s.starts_with("modify_")
+        || s.starts_with("create_") || s.starts_with("exact_") || s.starts_with("external_")
+        || s.ends_with(".literal")
+}
+
+/// Reads every attribute left to right. Supported: `dot_ private_ executable_ symlink_ .tmpl`.
+/// `literal_` ends parsing and makes the rest a literal name, so no later attribute applies.
+priv fn parse_attrs(base: str) -> Parsed {
+    let name: str = base.clone();
+    let exec: bool = false;
+    let owner_only: bool = false;
+    let dot: bool = false;
+    let literal: bool = false;
+    let link: bool = false;
+    loop {
+        if name.starts_with("literal_") {
+            name = after_prefix(name, "literal_");
+            literal = true;
+            break;
+        } else if name.starts_with("dot_") {
+            name = after_prefix(name, "dot_");
+            dot = true;
+        } else if name.starts_with("private_") {
+            name = after_prefix(name, "private_");
+            owner_only = true;
+        } else if name.starts_with("executable_") {
+            name = after_prefix(name, "executable_");
+            exec = true;
+        } else if name.starts_with("symlink_") {
+            name = after_prefix(name, "symlink_");
+            link = true;
+        } else if is_unsupported_name(name) {
+            return Parsed { name, kind: Kind.Unsupported, exec, owner_only, dot, literal };
+        } else {
+            break;
+        }
+    }
+    let template: bool = if literal {
+        false
+    } else if name.ends_with(".tmpl") && name.len > 5u64 {
+        name = std.text.strip_suffix(name, ".tmpl") catch { NotFound { .. } => name.clone() };
+        true
+    } else {
+        false
+    };
+    // A templated link has no single right answer here: its rendered text is a target, not content.
+    let kind: Kind = if template && link {
+        Kind.Unsupported
+    } else if template {
+        Kind.Template
+    } else if link {
+        Kind.Link
+    } else {
+        Kind.File
+    };
+    Parsed { name, kind, exec, owner_only, dot, literal };
+}
+
+/// Kind, exec, owner_only for one source file name.
+pub fn parse_name(base: str) -> (Kind, bool, bool) {
+    let p: Parsed = parse_attrs(base);
+    (p.kind, p.exec, p.owner_only)
+}
+
+pub fn target_of(source: str) -> str {
+    let parts: Vec<str> = source.split("/");
+    let out: Vec<str> = Vec.with_capacity(parts.len());
+    for part in parts {
+        let p: Parsed = parse_attrs(part);
+        let leaf: str = if p.kind == Kind.Unsupported {
+            part.clone()
+        } else if p.dot {
+            std.text.concat(".", p.name)
+        } else {
+            p.name
+        };
+        out.push(leaf)
+    };
+    std.text.join(out, "/")
+}
+
+/// Every candidate source file, repo-relative and sorted. Dot names (`.git`, `.chezmoiignore`,
+/// `.chezmoiroot`) and `node_modules` folders are never candidates.
+pub fn list_sources(repo: str) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let out: Vec<str> = Vec.new();
+    let todo: Vec<str> = Vec.new();
+    todo.push("");
+    let i: u64 = 0u64;
+    loop {
+        if i >= todo.len() { break };
+        let rel: str = match todo.get_view(i) {
+            Option.Some(v) => v.to_owned(),
+            Option.None => "",
+        };
+        let dir: str = std.path.join(repo, rel);
+        let prefix: str = if rel.is_empty() { "" } else { std.text.concat(rel, "/") };
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch {
+            std.sys.IoError { path, .. } => fail Fault { path, what: "cannot read folder" },
+        };
+        for e in entries {
+            if e.name.starts_with(".") {
+            } else {
+                let child: str = std.text.concat(prefix, e.name);
+                if e.kind is std.sys.FileKind.Dir {
+                    if e.name != "node_modules" { todo.push(child) };
+                } else if !(e.kind is std.sys.FileKind.Other) {
+                    out.push(child);
+                }
+            };
+        }
+        i += 1u64;
+    }
+    out.sort();
+    out
+}
+
+/// `rel`'s parent folder, repo-relative, or empty at the top.
+priv fn dir_of(rel: str) -> str {
+    let parts: Vec<str> = rel.split("/");
+    if parts.len() <= 1u64 { return "" };
+    std.text.join(parts.slice(0u64, parts.len() - 1u64), "/")
+}
+
+/// The text of `path`, or empty when the file is absent.
+priv fn text_or_empty(path: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let there: bool = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { path: at, .. } => fail Fault { path: at.clone(), what: "cannot stat file" },
+    };
+    if !there { return "" };
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: at, .. } => fail Fault { path: at.clone(), what: "cannot read file" },
+        std.Malformed { .. } => fail Fault { path: path.clone(), what: "file is not text" },
+    }
+}
+
+/// Changes when a source is added, removed or renamed, or an ignore file is edited. A source's
+/// own bytes never enter it, so an edited source keeps the same key.
+pub fn tree_key(repo: str, sources: Vec<str>) -> str needs { std.sys.Fs } fails { Fault } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sources.len() * 8u64 + 64u64);
+    buf.push_str("bmoi-tree-v1\n");
+    for s in sources {
+        buf.push_str(s);
+        buf.push_str("\n");
+    };
+    buf.push_str("--ignore--\n");
+    buf.push_str(text_or_empty(std.path.join(repo, ".chezmoiroot"))?);
+    buf.push_str("\n");
+    buf.push_str(text_or_empty(std.path.join(repo, ".chezmoiignore"))?);
+    buf.push_str("\n");
+    let seen: Set<str> = Set.new();
+    for s in sources {
+        let parent: str = dir_of(s);
+        if !parent.is_empty() { let _ = seen.insert(parent) };
+    }
+    let dirs: Vec<str> = seen.items_view().to_vec();
+    dirs.sort();
+    for d in dirs {
+        let ignore: str = std.path.join(std.path.join(repo, d), ".chezmoiignore");
+        buf.push_str(d);
+        buf.push_str("\n");
+        buf.push_str(text_or_empty(ignore)?);
+        buf.push_str("\n");
+    }
+    std.enc.hex_str(std.crypto.sha256(buf.view_of()))
+}
+
+/// Sources to move aside because another source has the same target. The kept source is the
+/// `private_` one when exactly one has it, else the first sorted name.
+pub fn duplicates(sources: Vec<str>) -> Vec<str> {
+    let keep: Map<str, str> = Map.new();
+    let losers: Vec<str> = Vec.new();
+    let ordered: Vec<str> = sources.clone();
+    ordered.sort();
+    for s in ordered {
+        let target: str = target_of(s);
+        match keep.get_cloned(target) {
+            Option.Some(kept) => {
+                let old: Parsed = parse_attrs(kept);
+                let cur: Parsed = parse_attrs(s);
+                if cur.owner_only && !old.owner_only {
+                    losers.push(kept);
+                    keep.insert(target, s.clone());
+                } else {
+                    losers.push(s.clone());
+                }
+            },
+            Option.None => keep.insert(target, s.clone()),
+        };
+    }
+    losers.sort();
+    losers
+}

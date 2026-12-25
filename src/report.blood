@@ -1,0 +1,138 @@
+/// Arguments, output lines and exit codes.
+namespace bmoi
+
+/// The text `--help` prints.
+pub const HELP: str = "usage: bmoi [--dry-run] [--plain] [-h|--help] [PATH...]\n"
+
+/// An unknown flag fails with `path` set to the flag and `what` set to `unknown option`.
+pub fn parse_args(args: Vec<str>, plain_env: bool) -> Options fails { Fault } {
+    let o: Options = Options { dry_run: false, plain: plain_env, help: false, paths: [] }
+    for a in args {
+        if a == "--dry-run" {
+            o.dry_run = true
+        } else if a == "--plain" {
+            o.plain = true
+        } else if a == "-h" || a == "--help" {
+            o.help = true
+        } else if a.starts_with("-") {
+            fail Fault { path: a.clone(), what: "unknown option" }
+        } else {
+            o.paths.push(a.clone())
+        }
+    }
+    o
+}
+
+/// The output block, one line per group: emoji unless `plain`, `would` in a dry run,
+/// at most three names then `+N more`. A kept or failed file keeps its own line and its reason.
+pub fn lines(s: Summary, plain: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if !s.imported.is_empty() {
+        let line: str = head_word(plain, "📥", if s.dry_run { "would save " } else { "saved " })
+        line.push_u64(s.imported.len())
+        line.push(" live edit")
+        if s.imported.len() != 1u64 { line.push("s") }
+        line.push(" to the repo: ")
+        line.push(names_list(s.imported))
+        out.push(line)
+    }
+    if !s.merged.is_empty() {
+        let line: str = head_word(plain, "🔀", if s.dry_run { "would merge " } else { "merged " })
+        line.push_u64(s.merged.len())
+        line.push(" live edit")
+        if s.merged.len() != 1u64 { line.push("s") }
+        if s.merged.len() == 1u64 {
+            line.push(" into its template: ")
+        } else {
+            line.push(" into their templates: ")
+        }
+        line.push(names_list(s.merged))
+        out.push(line)
+    }
+    if !s.updated.is_empty() {
+        let line: str = head_word(plain, "📤", if s.dry_run { "would update " } else { "updated " })
+        line.push_u64(s.updated.len())
+        line.push(" file")
+        if s.updated.len() != 1u64 { line.push("s") }
+        line.push(": ")
+        line.push(names_list(s.updated))
+        out.push(line)
+    }
+    append_faults(mut out, s.kept, plain, "⚠️", "left alone ")
+    append_faults(mut out, s.failed, plain, "❌", "failed ")
+    let line: str = head_word(plain, "🔎", "")
+    line.push_u64(s.checked)
+    line.push(" file")
+    if s.checked != 1u64 { line.push("s") }
+    line.push(" checked in ")
+    line.push(std.text.fmt_f64_fixed(s.ns.to_f64() / 1000000000.0, 2))
+    line.push("s")
+    out.push(line)
+    out
+}
+
+/// `0` all settled, `1` a file failed (the rest still ran), `3` finished but some live files
+/// were left alone. `2` is main's answer to the parse_args fault, never a summary's.
+pub fn exit_code(s: Summary) -> u8 {
+    if !s.failed.is_empty() {
+        1u8
+    } else if !s.kept.is_empty() {
+        3u8
+    } else {
+        0u8
+    }
+}
+
+/// Up to three `emoji words PATH: what` lines, then one `words N more` line for the rest.
+priv fn append_faults(mut out: Vec<str>, faults: Vec<Fault>, plain: bool, emoji: str, words: str) {
+    let shown: u64 = if faults.len() > 3u64 { 3u64 } else { faults.len() }
+    let i: u64 = 0
+    while i < shown {
+        match faults.get_view(i) {
+            Option.Some(f) => {
+                let line: str = head_word(plain, emoji, words)
+                line.push(f.path)
+                line.push(": ")
+                line.push(f.what)
+                out.push(line)
+            },
+            Option.None => {},
+        }
+        i += 1
+    }
+    if faults.len() > shown {
+        let line: str = head_word(plain, emoji, words)
+        line.push_u64(faults.len() - shown)
+        line.push(" more")
+        out.push(line)
+    }
+}
+
+/// `emoji words` with one space between, or `words` alone when `plain`.
+priv fn head_word(plain: bool, emoji: str, words: str) -> str {
+    let h: str = ""
+    if !plain {
+        h.push(emoji)
+        h.push(" ")
+    }
+    h.push(words)
+    h
+}
+
+/// The first three names, comma separated, then `, +N more` when any are hidden.
+priv fn names_list(names: [str]) -> str {
+    let t: str = ""
+    let shown: u64 = if names.len() > 3u64 { 3u64 } else { names.len() }
+    let i: u64 = 0
+    while i < shown {
+        if i > 0u64 { t.push(", ") }
+        t.push(names[i])
+        i += 1
+    }
+    if names.len() > shown {
+        t.push(", +")
+        t.push_u64(names.len() - shown)
+        t.push(" more")
+    }
+    t
+}

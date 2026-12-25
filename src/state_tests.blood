@@ -1,0 +1,224 @@
+/// Tests for the bmoi state file: round trip, moving bad files aside, mode 0600, and the
+/// first-run hashes seeded from chezmoi's `entryState` bucket.
+namespace bmoi
+
+/// A fake process layer: answers `run_status` with the given streams and exit code, and never
+/// touches the machine.
+priv layer SeedProcess(stdout: str, stderr: str, code: u8): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program != "chezmoi" {
+            fail std.sys.io(std.sys.IoKind.NotFound, cmd.program)
+        };
+        std.sys.Output {
+            status: std.sys.Exit.Code { code: code },
+            stdout: stdout.clone(),
+            stderr: stderr.clone(),
+        }
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 {
+        1
+    }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() {
+        ()
+    }
+
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+/// A bucket shaped like `chezmoi state get-bucket --bucket=entryState` prints: two files and a
+/// folder that carries no `contentsSHA256`.
+priv const SEED_SAMPLE: str = "{\"/home/u/.Xresources\":{\"contentsSHA256\":\"f9307efb73fc5aa61b08f1ea08b0e2386b45b16591495dcec246c0348e77969c\",\"mode\":436,\"type\":\"file\"},\"/home/u/.agents\":{\"mode\":2147484157,\"type\":\"dir\"},\"/home/u/.config/a.conf\":{\"contentsSHA256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"mode\":436,\"type\":\"file\"}}"
+
+priv fn stamp(len: u64, mtime: i64, inode: u64, hash: str) -> Stamp {
+    Stamp { len: len, mtime: mtime, ctime: mtime, inode: inode, hash: hash.clone() }
+}
+
+priv fn sample_state() -> State {
+    let entry: Entry = Entry {
+        target: ".config/a.conf",
+        source: "dot_config/a.conf",
+        kind: Kind.File,
+        exec: false,
+        owner_only: false,
+    };
+    let entries: Vec<Entry> = Vec.new();
+    entries.push(entry)
+    let template_entry: Entry = Entry {
+        target: ".Xresources",
+        source: "dot_Xresources.tmpl",
+        kind: Kind.Template,
+        exec: false,
+        owner_only: false,
+    };
+    entries.push(template_entry)
+    let record: Record = Record {
+        target: ".config/a.conf",
+        last: "aaaa",
+        live: stamp(4u64, 1_000i64, 7u64, "aaaa"),
+        source: stamp(4u64, 900i64, 8u64, "aaaa"),
+        rendered: "aaaa",
+    };
+    let records: Vec<Record> = Vec.new();
+    records.push(record)
+    State {
+        version: STATE_VERSION,
+        saved_at: 1_700_000_000_000_000_000i64,
+        source_dir: "/home/u/.local/share/chezmoi",
+        config_key: "config-key",
+        tree_key: "tree-key",
+        entries: entries,
+        records: records,
+    }
+}
+
+priv fn aside_of(path: str) -> str {
+    let p: str = path.clone();
+    p.push(".bad");
+    p
+}
+
+test "state round trip keeps source, entries and records" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmoi-state")?;
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.path.join(td.path(), "state.json")
+        let sample: State = sample_state()
+        save_state(path, sample)?
+        match load_state(path)? {
+            .Some(got) => {
+                assert got.version == STATE_VERSION
+                assert got.saved_at == sample.saved_at
+                assert got.source_dir == "/home/u/.local/share/chezmoi"
+                assert got.config_key == "config-key"
+                assert got.tree_key == "tree-key"
+                assert got.entries.len() == 2u64
+                assert got.entries[0u64].source == "dot_config/a.conf"
+                assert got.entries[1u64].kind is Kind.Template
+                assert got.records.len() == 1u64
+                assert got.records[0u64].last == "aaaa"
+                assert got.records[0u64].live.inode == 7u64
+                assert got.records[0u64].source.inode == 8u64
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "missing state file loads as none and creates nothing" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmoi-missing")?;
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.path.join(td.path(), "state.json")
+        assert load_state(path)?.is_none()
+        assert !std.sys.Fs.exists(path)?
+        assert !std.sys.Fs.exists(aside_of(path))?
+    }
+}
+
+test "corrupt state is moved aside and answers none" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmoi-corrupt")?;
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.path.join(td.path(), "state.json")
+        std.sys.write_text(path, "{\"version\": 1, \"entries\": [")?
+        assert load_state(path)?.is_none()
+        assert !std.sys.Fs.exists(path)?
+        assert std.sys.Fs.exists(aside_of(path))?
+        assert std.sys.Fs.read_text(aside_of(path))? == "{\"version\": 1, \"entries\": ["
+    }
+}
+
+test "wrong-version state is moved aside and answers none" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmoi-version")?;
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.path.join(td.path(), "state.json")
+        let stale: State = sample_state()
+        stale.version = STATE_VERSION + 1u64
+        save_state(path, stale)?
+        let before: str = std.sys.Fs.read_text(path)?
+        assert load_state(path)?.is_none()
+        assert !std.sys.Fs.exists(path)?
+        assert std.sys.Fs.read_text(aside_of(path))? == before
+    }
+}
+
+test "saved state is owner-only 0600" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmoi-mode")?;
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.path.join(td.path(), "state.json")
+        save_state(path, sample_state())?
+        let st: std.sys.Stat = std.sys.Fs.lstat(path)?
+        assert (st.mode & 0o777u16) == 0o600u16
+    }
+}
+
+test "a folder at the state path is moved aside" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmoi-folder")?;
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.path.join(td.path(), "state.json")
+        std.sys.Fs.create_dir(path)?
+        assert load_state(path)?.is_none()
+        assert !std.sys.Fs.exists(path)?
+        assert std.sys.Fs.exists(aside_of(path))?
+    }
+}
+
+test "parse_seed keeps only paths with contentsSHA256" {
+    let seed: Map<str, str> = parse_seed(SEED_SAMPLE)?
+    assert seed.len() == 2u64
+    assert seed.get("/home/u/.Xresources")? == "f9307efb73fc5aa61b08f1ea08b0e2386b45b16591495dcec246c0348e77969c"
+    assert seed.get("/home/u/.config/a.conf")? == "0000000000000000000000000000000000000000000000000000000000000000"
+    assert !seed.contains("/home/u/.agents")
+}
+
+test "seed runs chezmoi and parses its bucket" {
+    provide { SeedProcess(SEED_SAMPLE, "", 0u8) } {
+        let seed: Map<str, str> = seed("/tmp/bmoi-fake-home")?
+        assert seed.len() == 2u64
+        assert seed.get("/home/u/.Xresources")? == "f9307efb73fc5aa61b08f1ea08b0e2386b45b16591495dcec246c0348e77969c"
+    }
+}
+
+test "seed reports a nonzero exit code without quoting its output" {
+    provide { SeedProcess("", "SECRET_STDERR_TEXT", 4u8) } {
+        let r: Result<Map<str, str>, Fault> = try {
+            .Ok(seed("/tmp/bmoi-fake-home")?)
+        } catch { e => .Err(e) }
+        match r {
+            .Ok(_) => assert false,
+            .Err(f) => {
+                assert f.path == "chezmoi"
+                assert f.what == "state get-bucket exited 4"
+                assert !f.what.contains("SECRET")
+            },
+        }
+    }
+}
+
+test "parse_seed rejects a non-object bucket" {
+    let r: Result<Map<str, str>, Fault> = try {
+        .Ok(parse_seed("[]")?)
+    } catch { e => .Err(e) }
+    match r {
+        .Ok(_) => assert false,
+        .Err(f) => assert f.what == "bucket is not an object",
+    }
+}
