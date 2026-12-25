@@ -24,6 +24,24 @@ bmoi                                  # use the repo from the config file
 
 State and backups are in `~/.local/state/bmoi/`.
 
+## Install on Ubuntu
+
+One opinionated command bootstraps a fresh Ubuntu machine with this tool and the
+`linux-config` dotfiles: apt dependencies, the Blood toolchain, a `bmoi` build,
+`chezmoi apply`, fish as the login shell, generated aliases and a seeded sync
+record. It overwrites live files, so it is meant for a fresh machine or your own
+setup.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Kevin-Mok/bmoi/main/scripts/install | bash
+```
+
+`scripts/install --dry-run` prints the plan. `--yes` uses passwordless sudo;
+`--no-ai`, `--no-services`, `--no-shell` and `--no-dotfiles` skip phases.
+[docs/cli-setup.md](docs/cli-setup.md) records what the setup is, why chezmoi
+runs first, and the manual steps that remain (sudo password once, log out for
+the new login shell, credentials).
+
 ## Watch
 
 `bmoi watch [--repo DIR] [--plain]` keeps syncing: it scans every listed repo
@@ -127,10 +145,14 @@ scripts/build      # installs ~/.local/bin/bmoi; BMOI_DEST overrides the path
 ```sh
 cd src && BLOOD_CC=clang-19 blood test
 python3 -m pytest tests
+BMOI_E2E=1 python3 -m pytest tests/test_install.py   # Docker, throwaway user
 ```
 
 The end-to-end tests build the real binary, give every run a throwaway home,
-state folder and `PATH`, and assert that no `chezmoi` is called.
+state folder and `PATH`, and assert that no `chezmoi` is called. `test_install.py`
+also has the opt-in Docker test that runs `scripts/install` as a temporary Ubuntu
+user and checks the login shell, aliases, `PATH`, `AGENTS.md`, skills and bmoi
+state.
 
 ## Credit
 

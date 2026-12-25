@@ -1,0 +1,494 @@
+#!/usr/bin/env bash
+# install: one-shot, opinionated Ubuntu setup for Kevin's CLI.
+#
+# Installs the apt packages this setup needs, the Blood toolchain, builds bmoi,
+# applies the linux-config dotfiles with chezmoi, makes fish the login shell, and
+# seeds bmoi's sync record. It overwrites live files that already exist.
+#
+# usage: scripts/install [--dry-run] [--yes] [--plain] [--quiet] [--json]
+#                        [--no-shell] [--no-dotfiles] [--no-ai] [--no-services]
+#        curl -fsSL https://raw.githubusercontent.com/Kevin-Mok/bmoi/main/scripts/install | bash
+#
+# Environment:
+#   BMOI_DIR       bmoi checkout         (default ~/coding/bmoi)
+#   DOTFILES_DIR   linux-config checkout (default ~/linux-config)
+#   BMOI_URL       (default https://github.com/Kevin-Mok/bmoi.git)
+#   DOTFILES_URL   (default https://github.com/Kevin-Mok/ai-cli-workflow.git)
+#   BLOOD_VERSION  (default 0.0.22)
+#   BMOI_DEST      installed binary      (default ~/.local/bin/bmoi)
+#   BLOOD_TARBALL  install from a local release tarball instead of downloading
+#   BLOOD_SHA256   expected checksum for BLOOD_TARBALL (unverified when unset)
+#
+# Exit: 0 ok, 1 a step failed, 2 usage, 3 missing prerequisite, 130 interrupted.
+set -euo pipefail
+
+bmoi_dir=${BMOI_DIR:-$HOME/coding/bmoi}
+dotfiles_dir=${DOTFILES_DIR:-$HOME/linux-config}
+bmoi_url=${BMOI_URL:-https://github.com/Kevin-Mok/bmoi.git}
+dotfiles_url=${DOTFILES_URL:-https://github.com/Kevin-Mok/ai-cli-workflow.git}
+blood_version=${BLOOD_VERSION:-0.0.22}
+bmoi_dest=${BMOI_DEST:-$HOME/.local/bin/bmoi}
+
+dry=0 yes=0 plain=${CLI_PLAIN:-0} quiet=0 json=0
+do_shell=1 do_dotfiles=1 do_ai=1 do_services=1
+
+usage() {
+  cat <<'USAGE'
+usage: install [--dry-run] [--yes] [--plain] [--quiet] [--json]
+               [--no-shell] [--no-dotfiles] [--no-ai] [--no-services]
+
+One-shot Ubuntu setup: apt dependencies, Blood, bmoi, the linux-config
+dotfiles, fish as the login shell, and the bmoi watch unit.
+
+  --dry-run       print the plan; run nothing that changes the system
+  --yes           use non-interactive sudo (passwordless sudo required)
+  --no-shell      do not change the login shell to fish
+  --no-dotfiles   do not run chezmoi apply
+  --no-ai         skip setup-dotfiles (plugins, skills, Context Mode)
+  --no-services   do not enable the systemd user units
+  --plain         ASCII labels, no emoji
+  --quiet         progress only on failure; still prints --json output
+  --json          print one machine-readable result object on stdout
+  -h, --help      show this help
+
+Environment: BMOI_DIR, DOTFILES_DIR, BMOI_URL, DOTFILES_URL, BLOOD_VERSION,
+BMOI_DEST, BLOOD_TARBALL, BLOOD_SHA256. Defaults: ~/coding/bmoi, ~/linux-config,
+upstream HTTPS clones. BLOOD_TARBALL lets an offline or cached install skip the
+release download; give BLOOD_SHA256 with it or the tarball is not verified.
+
+Exit: 0 ok, 1 a step failed, 2 usage, 3 missing prerequisite, 130 interrupted.
+Bootstrapping overwrites live files; this is intentionally single-user.
+USAGE
+}
+
+say() { # glyph text   (status lines go to stderr)
+  local glyph=$1 text=$2
+  [ "$quiet" = 1 ] && return 0
+  if [ "$plain" = 1 ]; then printf '%s\n' "$text" >&2
+  else printf '%s %s\n' "$glyph" "$text" >&2; fi
+}
+phase() { [ "$quiet" = 1 ] && return 0; printf '\n' >&2; say "$1" "$2"; }
+record() { steps+=("$1:$2"); }
+die() { say '❌' "$1"; record "error" "failed"; exit 3; }
+fail() { say '❌' "$1"; record "error" "failed"; exit 1; }
+
+steps=()
+keepalive=''
+cleanup() {
+  [ -n "${keepalive:-}" ] && kill "$keepalive" 2>/dev/null || true
+  rm -rf "${tmp:-}" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h|--help) usage; exit 0 ;;
+    --dry-run) dry=1 ;;
+    --yes) yes=1 ;;
+    --plain) plain=1 ;;
+    --quiet) quiet=1 ;;
+    --json) json=1 ;;
+    --no-shell) do_shell=0 ;;
+    --no-dotfiles) do_dotfiles=0 ;;
+    --no-ai) do_ai=0 ;;
+    --no-services) do_services=0 ;;
+    *) printf 'error: unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+run() { # command...
+  if [ "$dry" = 1 ]; then say '·' "would run: $*"; return 0; fi
+  say '🔄' "$*"
+  "$@"
+}
+
+sudo_run() {
+  if [ "$dry" = 1 ]; then say '·' "would run with sudo: $*"; return 0; fi
+  if [ "$yes" = 1 ]; then sudo -n "$@"; else sudo "$@"; fi
+}
+
+require_cmd() { command -v "$1" >/dev/null 2>&1 || die "$1 is required but not installed"; }
+
+# Tools this installer puts in ~/.local/bin (chezmoi, bmoi) must be found.
+export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
+
+# -----------------------------------------------------------------------------
+
+[ "$quiet" = 1 ] || say '🧭' "install: Ubuntu one-shot for $(id -un)@$(hostname -s 2>/dev/null || echo host)"
+say '📄' "bmoi=$bmoi_dir dotfiles=$dotfiles_dir dry-run=$dry"
+
+phase '🚧' 'Preflight'
+[ "$(id -u)" -eq 0 ] && die 'run as your normal user, not root; the script asks for sudo itself'
+[ -r /etc/os-release ] || die 'cannot read /etc/os-release; this installer is Ubuntu-only'
+# shellcheck disable=SC1091
+. /etc/os-release
+[ "${ID:-}" = ubuntu ] || die "this installer is Ubuntu-only (found ${ID:-unknown})"
+require_cmd sudo
+[ "$dry" = 1 ] || require_cmd apt-get
+if [ "$yes" = 1 ] && [ "$dry" = 0 ]; then
+  sudo -n true 2>/dev/null || die '--yes needs passwordless sudo; rerun without --yes to be prompted'
+elif [ "$dry" = 0 ]; then
+  sudo -v || die 'sudo authentication failed'
+  # One prompt: keep the sudo timestamp fresh through the long install.
+  ( while sleep 45; do sudo -n -v 2>/dev/null || exit 0; done ) &
+  keepalive=$!
+fi
+record preflight ok
+
+# -----------------------------------------------------------------------------
+
+phase '📦' 'Packages'
+pkgs=(git curl ca-certificates build-essential clang-19 lld-19 fish python3 python3-venv unzip)
+if [ "$dry" = 1 ]; then
+  say '·' "would apt-get update and install: ${pkgs[*]}"
+else
+  say '🔄' 'apt-get update'
+  sudo_run apt-get update -qq
+  say '🔄' "apt-get install ${pkgs[*]}"
+  sudo_run env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${pkgs[@]}"
+fi
+record packages ok
+
+if command -v chezmoi >/dev/null 2>&1; then
+  say '✅' "chezmoi already installed: $(command -v chezmoi)"
+else
+  say '🔄' 'install chezmoi into ~/.local/bin'
+  if [ "$dry" = 1 ]; then
+    say '·' 'would run: sh -c "$(curl -fsLS get.chezmoi.io)" -- -b ~/.local/bin'
+  else
+    mkdir -p "$HOME/.local/bin"
+    sh -c "$(curl -fsLS get.chezmoi.io)" -- -b "$HOME/.local/bin" >&2
+  fi
+fi
+record chezmoi ok
+
+# -----------------------------------------------------------------------------
+
+phase '🧰' 'Blood toolchain'
+if [ -x "$HOME/.blood/bin/blood" ]; then
+  say '✅' "blood already installed: $("$HOME/.blood/bin/blood" version 2>/dev/null | head -1 || echo "$HOME/.blood/bin/blood")"
+else
+  case $(uname -m) in
+    x86_64) blood_arch=x86_64 ;;
+    aarch64|arm64) blood_arch=arm64 ;;
+    *) die "unsupported architecture: $(uname -m)" ;;
+  esac
+  asset="blood-$blood_version-linux-$blood_arch.tar.gz"
+  base="https://github.com/anomalyco/blood/releases/download/v$blood_version"
+  if [ "$dry" = 1 ]; then
+    if [ -n "${BLOOD_TARBALL:-}" ]; then
+      say '·' "would verify ${BLOOD_TARBALL} and install it to ~/.blood/toolchains/v$blood_version"
+    else
+      say '·' "would download $asset, verify its SHA-256 and install to ~/.blood/toolchains/v$blood_version"
+    fi
+  else
+    tmp=$(mktemp -d)
+    if [ -n "${BLOOD_TARBALL:-}" ]; then
+      [ -r "${BLOOD_TARBALL}" ] || die "BLOOD_TARBALL is not readable: ${BLOOD_TARBALL}"
+      cp "${BLOOD_TARBALL}" "$tmp/$asset"
+      if [ -n "${BLOOD_SHA256:-}" ]; then
+        (cd "$tmp" && echo "${BLOOD_SHA256}  $asset" | sha256sum -c --status) \
+          || fail "checksum mismatch for ${BLOOD_TARBALL}"
+      else
+        say '⚠️' 'BLOOD_TARBALL given without BLOOD_SHA256; checksum not verified'
+      fi
+    else
+      say '🔄' "download $asset"
+      curl -fsSL -o "$tmp/$asset" "$base/$asset"
+      curl -fsSL -o "$tmp/SHA256SUMS.txt" "$base/SHA256SUMS.txt"
+      (cd "$tmp" && grep "  $asset$" SHA256SUMS.txt | sha256sum -c --status) \
+        || fail "checksum mismatch for $asset"
+    fi
+    mkdir -p "$HOME/.blood/toolchains/v$blood_version" "$HOME/.blood/bin"
+    tar xzf "$tmp/$asset" -C "$HOME/.blood/toolchains/v$blood_version"
+    ln -sfn "toolchains/v$blood_version" "$HOME/.blood/default"
+    ln -sfn ../default/blood "$HOME/.blood/bin/blood"
+    ln -sfn ../default/blood-dev "$HOME/.blood/bin/blood-dev"
+    say '✅' "installed $HOME/.blood/toolchains/v$blood_version"
+  fi
+fi
+record blood ok
+
+# -----------------------------------------------------------------------------
+
+phase '📥' 'Checkouts'
+clone_or_update() { # url dir name
+  local url=$1 dir=$2 name=$3
+  if [ -d "$dir/.git" ]; then
+    say '✅' "$name already checked out at $dir"
+    if [ "$dry" = 1 ]; then say '·' "would fast-forward $dir if it has no local changes"; return 0; fi
+    if [ -n "$(git -C "$dir" status --porcelain 2>/dev/null)" ]; then
+      say '⚠️' "$dir has local changes; left alone"
+    else
+      git -C "$dir" pull --ff-only -q || say '⚠️' "could not fast-forward $dir; using the current checkout"
+    fi
+  elif [ "$dry" = 1 ]; then
+    say '·' "would git clone $url $dir"
+  else
+    mkdir -p "$(dirname "$dir")"
+    say '🔄' "git clone $url"
+    git clone -q --depth 1 "$url" "$dir" || fail "could not clone $url"
+  fi
+}
+clone_or_update "$bmoi_url" "$bmoi_dir" 'bmoi'
+clone_or_update "$dotfiles_url" "$dotfiles_dir" 'linux-config'
+record checkouts ok
+
+# -----------------------------------------------------------------------------
+
+phase '🔨' 'Build bmoi'
+[ -x "$bmoi_dir/scripts/build" ] || die "no build script at $bmoi_dir/scripts/build"
+if [ "$dry" = 1 ]; then
+  say '·' "would run $bmoi_dir/scripts/build (BLOOD_CC=clang-19, PATH=$HOME/.blood/bin)"
+else
+  PATH="$HOME/.blood/bin:$PATH" \
+  run env BLOOD_CC="${BLOOD_CC:-clang-19}" BMOI_DEST="$bmoi_dest" \
+    "$bmoi_dir/scripts/build" || fail 'bmoi build failed'
+  [ -x "$bmoi_dest" ] || fail "build finished but $bmoi_dest is missing"
+fi
+record build ok
+
+# -----------------------------------------------------------------------------
+
+phase '🪄' 'Dotfiles'
+if [ "$do_dotfiles" = 1 ]; then
+  [ -d "$dotfiles_dir" ] || die "no dotfiles checkout at $dotfiles_dir"
+  cfg="$HOME/.config/chezmoi/chezmoi.toml"
+  if [ -e "$cfg" ]; then
+    say '✅' "chezmoi config exists: $cfg"
+  else
+    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then gui=true; else gui=false; fi
+    host=$(hostname -s 2>/dev/null || echo ubuntu)
+    if [ "$dry" = 1 ]; then
+      say '·' "would write $cfg (sourceDir=$dotfiles_dir, gui=$gui, hostname=$host)"
+    else
+      mkdir -p "$(dirname "$cfg")"
+      cat >"$cfg" <<EOF
+sourceDir = "$dotfiles_dir"
+
+[data]
+    hostname = "$host"
+    gui = $gui
+    ext_kb = false
+    linux_os = "ubuntu"
+    mailHost = "mail.example.com"
+    mailPort = 465
+    mailTlsStarttls = "off"
+    mailAddress = "user@example.com"
+    mailRealName = "User"
+    calendarHost = "cal.example.com"
+    calendarPath = "/cal.php/calendars/User/default"
+    calendarUsername = "User"
+    migrationOffline = true
+EOF
+      say '✅' "wrote $cfg"
+    fi
+  fi
+  if [ "$dry" = 1 ]; then
+    say '·' "would run chezmoi apply --force --source $dotfiles_dir (overwrites live files)"
+  else
+    say '🔄' 'chezmoi apply --force'
+    chezmoi --source "$dotfiles_dir" apply --force || fail 'chezmoi apply failed'
+  fi
+  record dotfiles ok
+
+  # The tracked source is scrubbed for publication: it says /home/example and
+  # example-user. Put the real home and user back in the applied files.
+  phase '🧷' 'Home paths'
+  if [ "$dry" = 1 ]; then
+    say '·' 'would replace /home/example and example-user in applied shell and tool config'
+  else
+    roots=()
+    for p in "$HOME/.config" "$HOME/.codex/config.toml" "$HOME/.codex/hooks.json" \
+             "$HOME/aliases/key_files" "$HOME/aliases/key_aliases" \
+             "$HOME/scripts" "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.vimrc" \
+             "$HOME/.xinitrc" "$HOME/.gitconfig" "$HOME/.taskrc"; do
+      [ -e "$p" ] && roots+=("$p")
+    done
+    hits=()
+    while IFS= read -r f; do
+      # Docs use the placeholder as an example, and sanitize-public-tree uses it
+      # as the pattern it scrubs; rewriting those would change their meaning.
+      case $f in
+        *.md|*.markdown|*/node_modules/*|*/sources.json|*/sanitize-public-tree) continue ;;
+      esac
+      hits+=("$f")
+    done < <(
+      grep -rIl --exclude='*.pyc' -e '/home/example' -e 'example-user' "${roots[@]}" 2>/dev/null || true
+    )
+    user=$(id -un)
+    for f in "${hits[@]}"; do
+      sed -i -e "s|/home/example-user|$HOME|g" -e "s|/home/example|$HOME|g" -e "s|example-user|$user|g" "$f"
+    done
+    say '✅' "restored real home paths in ${#hits[@]} files"
+  fi
+  record paths ok
+else
+  say '·' 'dotfiles skipped (--no-dotfiles)'
+fi
+
+phase '🔗' 'Aliases and script paths'
+if [ "$dry" = 1 ]; then
+  say '·' 'would run ~/scripts/sync-shortcuts and ~/scripts/link-claude-skills'
+else
+  if [ -x "$HOME/scripts/sync-shortcuts" ]; then
+    say '🔄' 'sync-shortcuts'
+    "$HOME/scripts/sync-shortcuts" || fail 'sync-shortcuts failed'
+  else
+    say '⚠️' "$HOME/scripts/sync-shortcuts missing; aliases were not generated"
+  fi
+  if [ -x "$HOME/scripts/link-claude-skills" ]; then
+    say '🔄' 'link-claude-skills'
+    "$HOME/scripts/link-claude-skills" || say '⚠️' 'link-claude-skills failed; rerun it later'
+  fi
+fi
+record shortcuts ok
+
+if [ "$do_ai" = 1 ]; then
+  phase '🧩' 'AI setup'
+  if [ "$dry" = 1 ]; then
+    say '·' 'would run ~/scripts/setup-dotfiles (plugins, skills, Context Mode)'
+  elif [ -x "$HOME/scripts/setup-dotfiles" ]; then
+    say '🔄' 'setup-dotfiles'
+    "$HOME/scripts/setup-dotfiles" || say '⚠️' 'setup-dotfiles failed; the shell setup is still complete'
+  else
+    say '⚠️' "$HOME/scripts/setup-dotfiles missing; skipped"
+  fi
+else
+  say '·' 'AI setup skipped (--no-ai)'
+fi
+record ai ok
+
+# -----------------------------------------------------------------------------
+
+phase '🐟' 'Login shell'
+fish_path=$(command -v fish 2>/dev/null || echo /usr/bin/fish)
+if [ "$do_shell" = 1 ]; then
+  if [ "$(getent passwd "$(id -un)" | cut -d: -f7)" = "$fish_path" ]; then
+    say '✅' "login shell already $fish_path"
+  else
+    if [ "$dry" = 1 ]; then
+      say '·' "would add $fish_path to /etc/shells and set it as the login shell"
+    else
+      grep -qx "$fish_path" /etc/shells 2>/dev/null || echo "$fish_path" | sudo_run tee -a /etc/shells >/dev/null
+      sudo_run usermod -s "$fish_path" "$(id -un)" || fail 'could not change the login shell'
+      say '✅' "login shell set to $fish_path (log out to pick it up)"
+    fi
+  fi
+else
+  say '·' 'login shell unchanged (--no-shell)'
+fi
+record shell ok
+
+# -----------------------------------------------------------------------------
+
+phase '👀' 'bmoi sync'
+bmoi_cfg="$HOME/.config/bmoi/config.toml"
+if [ -e "$bmoi_cfg" ]; then
+  say '✅' "bmoi config exists: $bmoi_cfg"
+elif [ "$dry" = 1 ]; then
+  say '·' "would write $bmoi_cfg with repo = $dotfiles_dir"
+else
+  mkdir -p "$(dirname "$bmoi_cfg")"
+  printf 'repo = "%s"\n' "$dotfiles_dir" >"$bmoi_cfg"
+  say '✅' "wrote $bmoi_cfg"
+fi
+if [ "$dry" = 1 ]; then
+  say '·' "would seed the bmoi record with $bmoi_dest --repo $dotfiles_dir"
+else
+  say '🔄' 'seed the bmoi record'
+  set +e
+  "$bmoi_dest" --repo "$dotfiles_dir" --plain
+  rc=$?
+  set -e
+  case $rc in
+    0) say '✅' 'bmoi record seeded' ;;
+    3) say '⚠️' 'bmoi left some live files alone; compare them by hand' ;;
+    *) fail "bmoi exited $rc" ;;
+  esac
+fi
+record sync ok
+
+# -----------------------------------------------------------------------------
+
+phase '♻️' 'User services'
+if [ "$do_services" = 1 ]; then
+  if [ "$dry" = 1 ]; then
+    say '·' 'would enable lingering and start bmoi-watch.service'
+  elif ! systemctl --user show-environment >/dev/null 2>&1; then
+    say '⚠️' 'no systemd user session; enable bmoi-watch.service after logging in'
+  else
+    sudo_run loginctl enable-linger "$(id -un)" || say '⚠️' 'could not enable lingering'
+    systemctl --user daemon-reload || true
+    systemctl --user enable --now bmoi-watch.service || say '⚠️' 'could not start bmoi-watch.service'
+    say '✅' 'bmoi-watch.service enabled'
+  fi
+else
+  say '·' 'user services unchanged (--no-services)'
+fi
+record services ok
+
+# -----------------------------------------------------------------------------
+
+phase '🔎' 'Checks'
+verify_fail=0
+check() { # label command...
+  local label=$1
+  shift
+  if "$@" >/dev/null 2>&1; then
+    [ "$quiet" = 0 ] && say '✅' "$label"
+  else
+    verify_fail=$((verify_fail + 1))
+    say '⚠️' "$label"
+  fi
+}
+if [ "$dry" = 1 ]; then
+  say '·' 'would check the login shell, aliases, PATH, AGENTS.md, skills, bmoi state'
+else
+  check "login shell is $fish_path" test "$(getent passwd "$(id -un)" | cut -d: -f7)" = "$fish_path"
+  check 'fish config applied' test -s "$HOME/.config/fish/config.fish"
+  check 'aliases generated' test -s "$HOME/.config/fish/key_abbr.fish"
+  check 'sync-shortcuts installed' test -x "$HOME/scripts/sync-shortcuts"
+  check 'AGENTS.md applied' test -s "$HOME/.codex/AGENTS.md"
+  check 'skills applied' test -s "$HOME/.agents/skills/cli-output/SKILL.md"
+  check 'bmoi installed' test -x "$bmoi_dest"
+  check 'bmoi record seeded' test -s "${XDG_STATE_HOME:-$HOME/.local/state}/bmoi/state.json"
+  if [ "$do_services" = 1 ]; then
+    check 'bmoi-watch enabled' systemctl --user is-enabled bmoi-watch.service
+  fi
+  if [ "$verify_fail" -gt 0 ]; then
+    say '⚠️' "$verify_fail checks need a look; rerun with --dry-run or inspect the paths above"
+    record verify warn
+  else
+    record verify ok
+  fi
+fi
+
+# -----------------------------------------------------------------------------
+shell_now=$(getent passwd "$(id -un)" | cut -d: -f7)
+if [ "$quiet" = 0 ]; then
+  printf '\n' >&2
+  say '🎉' 'install complete'
+  printf '   %-10s %s\n' shell "$shell_now" >&2
+  printf '   %-10s %s\n' bmoi "$bmoi_dest" >&2
+  printf '   %-10s %s\n' dotfiles "$dotfiles_dir" >&2
+  printf '   %-10s %s\n' next 'log out and back in, then run: bmoi --help' >&2
+fi
+
+if [ "$json" = 1 ]; then
+  jesc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+  printf '{"ok":true,"user":"%s","home":"%s","shell":"%s","bmoi":"%s","dotfiles":"%s","dry_run":%s,"steps":[' \
+    "$(jesc "$(id -un)")" "$(jesc "$HOME")" "$(jesc "$shell_now")" \
+    "$(jesc "$bmoi_dest")" "$(jesc "$dotfiles_dir")" \
+    "$([ "$dry" = 1 ] && echo true || echo false)"
+  sep=''
+  for step in "${steps[@]}"; do
+    printf '%s{"name":"%s","status":"%s"}' "$sep" "${step%%:*}" "${step#*:}"
+    sep=,
+  done
+  printf ']}\n'
+fi
+
+exit 0
